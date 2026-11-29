@@ -58,6 +58,15 @@ BLUE = "#4fa8ff"
 PURPLE = "#b48cff"
 FONT = "Segoe UI"
 
+# 浏览器视口恒为 1920x1080（browser_auto_api/window.py 的 VIEW_WIDTH/VIEW_HEIGHT）。
+# 中间浏览器窗格的 (高*1920)/(宽*1080) 落在 [1/SLACK, SLACK] 内时页面几乎占满，
+# traffic log 留在右侧栏；窗格偏扁（比例 <= 1/SLACK）→ 浏览器靠左，右边留白条放
+# traffic log；窗格偏高（比例 >= SLACK）→ 浏览器靠上，下方留白条放 traffic log。
+# 调节搬家阈值只需改这一个变量。
+BROWSER_FIT_SLACK = 1.1
+BROWSER_VIEW_W = 1920
+BROWSER_VIEW_H = 1080
+
 STATUS_COLORS = {"wait": YELLOW, "live": GREEN, "error": RED}
 
 ROOT = Path(__file__).resolve().parent
@@ -451,8 +460,14 @@ class CrDeckInspectorApp:
 
         tk.Frame(side, bg=PANEL_2, height=1).pack(fill=tk.X, pady=(14, 0), **pad)
 
-        log_head = tk.Frame(side, bg=PANEL)
-        log_head.pack(fill=tk.X, pady=(12, 4), **pad)
+        # traffic log 整块挂在 root 下，用 place(in_=...) 在侧栏槽位与浏览器
+        # 留白条槽位之间搬家（内容不重建、不丢）。
+        self.log_slot = tk.Frame(side, bg=PANEL)
+        self.log_slot.pack(fill=tk.BOTH, expand=True, pady=(0, 12), **pad)
+
+        self.log_holder = tk.Frame(self.root, bg=PANEL)
+        log_head = tk.Frame(self.log_holder, bg=PANEL)
+        log_head.pack(fill=tk.X, padx=12, pady=(12, 4))
         tk.Label(log_head, text="TRAFFIC LOG", bg=PANEL, fg=MUTED, font=(FONT, 9, "bold")).pack(
             side=tk.LEFT
         )
@@ -464,8 +479,8 @@ class CrDeckInspectorApp:
         ).pack(side=tk.RIGHT)
         self._mini_button(log_head, "Clear", self._clear_log).pack(side=tk.RIGHT, padx=(0, 6))
 
-        log_wrap = tk.Frame(side, bg=PANEL)
-        log_wrap.pack(fill=tk.BOTH, expand=True, pady=(0, 12), **pad)
+        log_wrap = tk.Frame(self.log_holder, bg=PANEL)
+        log_wrap.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
         self.log_text = tk.Text(
             log_wrap, bg="#0b1016", fg="#c3d0dd", insertbackground=FG, relief=tk.FLAT,
             wrap=tk.WORD, font=("Consolas", 9), state=tk.DISABLED, height=10,
@@ -478,6 +493,16 @@ class CrDeckInspectorApp:
         for tag, color in (("req", BLUE), ("resp", GREEN), ("err", RED),
                            ("ws", PURPLE), ("info", MUTED)):
             self.log_text.tag_configure(tag, foreground=color)
+
+        self.log_holder.place(in_=self.log_slot, x=0, y=0, relwidth=1, relheight=1)
+        self.log_holder.lift()
+
+        # 浏览器窗格里的留白条槽位，几何由 _update_log_layout 按需摆放。
+        self.log_strip_slot = tk.Frame(self.browser_pane, bg=PANEL)
+        self._log_mode = "side"
+        self._log_strip_rect = None
+        self._browser_anchor_mode = "center"
+        self.browser_pane.bind("<Configure>", lambda _event: self._update_log_layout())
 
     def _make_button(self, parent, text: str, command, primary: bool = False) -> tk.Button:
         return tk.Button(
@@ -526,6 +551,59 @@ class CrDeckInspectorApp:
         except tk.TclError:
             pass
 
+    def _update_log_layout(self) -> None:
+        """按浏览器窗格与 1920x1080 视口的比例决定 traffic log 放哪。
+
+        比例 = (高*1920)/(宽*1080)：在 [1/SLACK, SLACK] 内页面几乎占满，
+        log 留在右侧栏；窗格偏扁（<= 1/SLACK）→ 浏览器靠左，log 搬到右边
+        留白条；窗格偏高（>= SLACK）→ 浏览器靠上，log 搬到下方留白条。
+        """
+        w = self.browser_pane.winfo_width()
+        h = self.browser_pane.winfo_height()
+        if w < 80 or h < 60:
+            return
+        slack = BROWSER_FIT_SLACK
+        ratio = (h * BROWSER_VIEW_W) / (w * BROWSER_VIEW_H)
+        if 1.0 / slack < ratio < slack:
+            mode, anchor, rect = "side", "center", None
+        else:
+            # 与 BrowserHost._fit 同一套取整，留白条才和视图边对齐。
+            k = min(BROWSER_VIEW_H, h, (w * BROWSER_VIEW_H) // BROWSER_VIEW_W)
+            k = (k // 9) * 9
+            if ratio <= 1.0 / slack:
+                vw = k * BROWSER_VIEW_W // BROWSER_VIEW_H
+                mode, anchor, rect = "right", "left", (vw, 0, w - vw, h)
+            else:
+                mode, anchor, rect = "bottom", "top", (0, k, w, h - k)
+            x, y, sw, sh = rect
+            if min(sw, sh) < 120:  # 留白条太窄，log 放不下就回侧栏
+                mode, anchor, rect = "side", "center", None
+        if mode == "side":
+            if self._log_strip_rect is not None:
+                self._log_strip_rect = None
+                self.log_strip_slot.place_forget()
+            if self._log_mode != "side":
+                self._log_mode = "side"
+                self.log_holder.place(in_=self.log_slot, x=0, y=0,
+                                      relwidth=1, relheight=1)
+            self._browser_anchor("center")
+            return
+        x, y, sw, sh = rect
+        if (x, y, sw, sh) != self._log_strip_rect:
+            self._log_strip_rect = (x, y, sw, sh)
+            self.log_strip_slot.place(x=x, y=y, width=sw, height=sh)
+        self.log_strip_slot.lift()
+        if self._log_mode != mode:
+            self._log_mode = mode
+            self.log_holder.place(in_=self.log_strip_slot, x=0, y=0,
+                                  relwidth=1, relheight=1)
+        self._browser_anchor(anchor)
+
+    def _browser_anchor(self, mode: str) -> None:
+        if self._browser_anchor_mode != mode:
+            self._browser_anchor_mode = mode
+            self._browser_send("ANCHOR " + mode)
+
     # ---------------- Browser process ----------------
 
     def _start_browser(self) -> None:
@@ -566,6 +644,9 @@ class CrDeckInspectorApp:
             self._append_log("[error] browser failed to start: %r" % (exc,), "err")
             return
         threading.Thread(target=self._browser_reader, args=(self._browser,), daemon=True).start()
+        # 新的 Qt 进程从居中锚点开始；稍后按当前几何重算并把锚点补发过去。
+        self._browser_anchor_mode = "center"
+        self.root.after(1500, self._update_log_layout)
 
     def _browser_reader(self, proc: subprocess.Popen) -> None:
         assert proc.stdout is not None

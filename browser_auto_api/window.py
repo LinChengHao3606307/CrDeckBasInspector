@@ -79,6 +79,15 @@ class BrowserHost(QWidget):
         self.setStyleSheet("background:#07090c;")
         self._view = None
         self._applying = False
+        self._anchor = "center"
+
+    def set_anchor(self, mode):
+        """留白条贴哪边：left=视图靠左（右边留白给 traffic log），
+        top=视图靠上（下边留白），center=居中。"""
+        if mode not in ("left", "top", "center") or mode == self._anchor:
+            return
+        self._anchor = mode
+        self._fit()
 
     def attach(self, view):
         self._view = view
@@ -99,7 +108,9 @@ class BrowserHost(QWidget):
             return
         k = self._fitted_height(w, h)
         vw = k * VIEW_WIDTH // VIEW_HEIGHT
-        view.setGeometry((w - vw) // 2, (h - k) // 2, vw, k)
+        x = 0 if self._anchor == "left" else (w - vw) // 2
+        y = 0 if self._anchor == "top" else (h - k) // 2
+        view.setGeometry(x, y, vw, k)
         self._set_zoom(k / float(VIEW_HEIGHT))
 
     @staticmethod
@@ -686,6 +697,8 @@ class MainWindow(QMainWindow):
             self.view.forward()
         elif cmd == "RELOAD":
             self.view.reload()
+        elif cmd == "ANCHOR":
+            self.browser_host.set_anchor(arg.lower())
         elif cmd == "SERVER":
             sub, _, port_text = arg.partition(" ")
             if sub.upper() == "START":
