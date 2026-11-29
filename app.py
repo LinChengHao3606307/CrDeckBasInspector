@@ -184,6 +184,10 @@ class CrDeckInspectorApp:
         self._ocr_events: queue.Queue[tuple[str, str]] = queue.Queue()
         self._last_ocr_at = 0.0
         self._lookup_busy = False
+        # Frame recording for offline debugging (frames saved without bbox).
+        self._recording = False
+        self._rec_dir = None
+        self._rec_count = 0
         self.quick_view = None
 
         self._build_ui()
@@ -303,6 +307,8 @@ class CrDeckInspectorApp:
             actions, "视频标注", self._pick_videos_for_annotation
         )
         self.annotate_button.pack(side=tk.LEFT, padx=(8, 0))
+        self.record_button = self._make_button(actions, "录制", self._toggle_recording)
+        self.record_button.pack(side=tk.LEFT, padx=(8, 0))
 
         self.firewall_label = tk.Label(actions, text="", bg=PANEL, fg=YELLOW, font=(FONT, 9))
         self.firewall_label.pack(side=tk.RIGHT)
@@ -1083,9 +1089,46 @@ class CrDeckInspectorApp:
         if now - self._last_ocr_at < 1.0:
             return
         self._last_ocr_at = now
+        if self._recording:
+            # Save the exact frame the OCR pipeline samples, without bbox.
+            self._rec_count += 1
+            try:
+                cv2.imwrite(
+                    str(self._rec_dir / ("frame_%04d.png" % self._rec_count)), frame
+                )
+            except Exception:
+                pass
         with self._ocr_frame_lock:
             self._ocr_frame = frame.copy()
         self._ocr_wake.set()
+
+    def _toggle_recording(self) -> None:
+        if self._recording:
+            self._recording = False
+            self.record_button.configure(
+                text="录制", bg=PANEL_2, fg=FG,
+                activebackground="#30363d", activeforeground=FG,
+            )
+            self._append_log(
+                "[record] stopped, %d frame(s) -> %s" % (self._rec_count, self._rec_dir),
+                "info",
+            )
+            return
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        out = ROOT / "recordings" / stamp
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            self._append_log("[record] cannot create folder: %r" % (exc,), "err")
+            return
+        self._rec_dir = out
+        self._rec_count = 0
+        self._recording = True
+        self.record_button.configure(
+            text="停止录制", bg=RED, fg="#ffffff",
+            activebackground="#c0392b", activeforeground="#ffffff",
+        )
+        self._append_log("[record] saving frames (no bbox, 1 fps) -> %s" % out, "resp")
 
     def _ocr_loop(self) -> None:
         recognizer = None
