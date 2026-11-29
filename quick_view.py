@@ -125,20 +125,41 @@ PAGE_TEMPLATE = """<!doctype html>
 <meta http-equiv="refresh" content="2">
 <title>Deck</title>
 <style>
-*{box-sizing:border-box}html,body{margin:0;min-height:100%%;background:#090d12;color:#f5f7fa}
-body{font-family:Arial,"Microsoft YaHei",sans-serif}main{max-width:900px;margin:auto;padding:20px}
-h1{margin:0;text-align:center;font-size:clamp(24px,4vw,42px);line-height:1.2}
-.clan{min-height:1.4em;margin:8px 0 20px;text-align:center;color:#aebdce;font-size:clamp(16px,2.5vw,25px)}
+*{box-sizing:border-box}html,body{margin:0;height:100%%;background:#090d12;color:#f5f7fa;overflow:hidden}
+body{font-family:Arial,"Microsoft YaHei",sans-serif}
+/* Fixed-size stage scaled to fit the real viewport: the whole deck always
+   stays fully visible, however small the display slot is. */
+main{position:absolute;left:0;top:0;transform-origin:0 0;width:900px;padding:20px}
+h1{margin:0;text-align:center;font-size:40px;line-height:1.2}
+.clan{min-height:1.4em;margin:8px 0 20px;text-align:center;color:#aebdce;font-size:22px}
 .cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
 .card{min-width:0;margin:0}.card img{display:block;width:100%%;aspect-ratio:5/6;object-fit:contain}
-figcaption{overflow:hidden;text-align:center;color:#e6edf3;font-size:clamp(10px,1.8vw,16px);line-height:1.25}
-@media(max-width:480px){main{padding:12px}.clan{margin-bottom:12px}.cards{gap:6px}}
+figcaption{overflow:hidden;text-align:center;color:#e6edf3;font-size:14px;line-height:1.25}
 </style>
 </head>
-<body><main>
+<body><main id="stage">
 <h1>%(name)s</h1>
 <div class="clan">%(clan)s</div>
 <div class="cards">%(cards)s</div>
-</main></body>
+</main>
+<script>
+(function(){
+  var st=document.getElementById('stage');
+  function fit(){
+    var w=window.innerWidth,h=window.innerHeight;
+    if(!w||!h)return;
+    st.style.transform='none';
+    var sw=st.offsetWidth,sh=st.offsetHeight;
+    if(!sw||!sh)return;
+    var s=Math.min(w/sw,h/sh,1);
+    st.style.transform='translate('+((w-sw*s)/2)+'px,'+((h-sh*s)/2)+'px) scale('+s+')';
+  }
+  window.addEventListener('resize',fit);
+  if(window.visualViewport)window.visualViewport.addEventListener('resize',fit);
+  window.addEventListener('load',fit);
+  setInterval(fit,200);
+  fit();
+})();
+</script></body>
 </html>
 """
