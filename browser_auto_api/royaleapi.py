@@ -6,6 +6,7 @@
 打开卡组页后按页头部落筛人。
 """
 
+import difflib
 import json
 import random
 import time
@@ -15,6 +16,8 @@ from . import cloudflare
 
 SEARCH_URL = "https://royaleapi.com/player/search/results?q=%s"
 PLAYER_URL = "https://royaleapi.com/player/%s/decks"
+CLAN_SEARCH_URL = "https://royaleapi.com/clans/search?name=%s"
+CLAN_URL = "https://royaleapi.com/clan/%s"
 
 CHALLENGE_TITLES = ("just a moment", "请稍候", "attention required",
                     "checking your browser", "正在进行安全验证")
@@ -269,6 +272,174 @@ SEARCH_FETCH_POLL = """
 """
 
 
+DECKS_FETCH_START = """
+(function(){
+  window.__crDecksHTML = 'PENDING';
+  fetch(%s, {credentials: 'include'})
+    .then(function(r){ return r.text(); })
+    .then(function(t){ window.__crDecksHTML = String(t); })
+    .catch(function(e){ window.__crDecksHTML = 'FETCH_ERROR:' + e; });
+  return JSON.stringify({started: true});
+})()
+"""
+
+# Deck pages are parsed offscreen exactly like the search fragment: the fetch
+# carries the Cloudflare cookies, DOMParser extracts decks and clan, and the
+# visible page is navigated only when a challenge must be exposed to the
+# clearance solver.
+DECKS_FETCH_POLL = """
+(function(){
+  var html = window.__crDecksHTML;
+  if (typeof html === 'undefined' || html === null || html === 'PENDING') {
+    return JSON.stringify({state: 'pending'});
+  }
+  if (String(html).indexOf('FETCH_ERROR:') === 0) {
+    return JSON.stringify({state: 'error', error: String(html)});
+  }
+  var doc = new DOMParser().parseFromString(String(html), 'text/html');
+  var decks = [];
+  doc.querySelectorAll('div.deck_segment').forEach(function(seg){
+    var nameEl = seg.querySelector('.deck_name_link a');
+    var cards = [];
+    seg.querySelectorAll('img.deck_card').forEach(function(img){
+      cards.push({
+        key: img.getAttribute('data-card-key') || '',
+        name: img.getAttribute('alt') || '',
+        src: img.getAttribute('src') || img.currentSrc || ''
+      });
+    });
+    if (cards.length || nameEl) {
+      decks.push({
+        name: nameEl ? nameEl.textContent.replace(/\\s+/g, ' ').trim() : '',
+        url: nameEl ? (nameEl.getAttribute('href') || '') : '',
+        cards: cards
+      });
+    }
+  });
+  var badge = doc.querySelector('.clan_badge a[href^="/clan/"]');
+  var clanTag = badge ? badge.getAttribute('href').replace('/clan/', '').trim() : '';
+  var clanName = '';
+  if (clanTag) {
+    doc.querySelectorAll('a[href="/clan/' + clanTag + '"]').forEach(function(a){
+      var t = a.textContent.replace(/\\s+/g, ' ').trim();
+      if (t && !clanName) clanName = t;
+    });
+  }
+  var bodyText = doc.body ? doc.body.innerText : '';
+  var empty = bodyText.indexOf('No decks to display') >= 0;
+  var notFound = /error 404|page not found/i.test(doc.title || '');
+  var raw = String(html);
+  return JSON.stringify({
+    state: 'done',
+    url: %s,
+    title: doc.title || '',
+    count: decks.length,
+    empty: empty,
+    notFound: notFound,
+    decks: decks,
+    clan: {name: clanName, tag: clanTag},
+    text: bodyText.slice(0, 400),
+    markers: {
+      raw_len: raw.length,
+      cloudflare: raw.indexOf('cf-chl') >= 0 || raw.indexOf('Just a moment') >= 0
+    }
+  });
+})()
+"""
+
+
+CLAN_SEARCH_FETCH_START = """
+(function(){
+  window.__crClanSearchHTML = 'PENDING';
+  fetch(%s, {credentials: 'include'})
+    .then(function(r){ return r.text(); })
+    .then(function(t){ window.__crClanSearchHTML = String(t); })
+    .catch(function(e){ window.__crClanSearchHTML = 'FETCH_ERROR:' + e; });
+  return JSON.stringify({started: true});
+})()
+"""
+
+# Clan search results: each entry is a.header[href^="/clan/<TAG>"] whose text
+# is the clan name; the tag comes straight from the href.
+CLAN_SEARCH_FETCH_POLL = """
+(function(){
+  var html = window.__crClanSearchHTML;
+  if (typeof html === 'undefined' || html === null || html === 'PENDING') {
+    return JSON.stringify({state: 'pending'});
+  }
+  if (String(html).indexOf('FETCH_ERROR:') === 0) {
+    return JSON.stringify({state: 'error', error: String(html)});
+  }
+  var doc = new DOMParser().parseFromString(String(html), 'text/html');
+  var out = [];
+  doc.querySelectorAll('a.header[href^="/clan/"]').forEach(function(a){
+    var tag = (a.getAttribute('href') || '').replace('/clan/', '').trim();
+    var name = (a.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (tag) out.push({name: name, tag: tag});
+  });
+  var raw = String(html);
+  return JSON.stringify({
+    state: 'done',
+    title: doc.title || '',
+    count: out.length,
+    results: out.slice(0, 20),
+    text: (doc.body ? doc.body.innerText : '').slice(0, 400),
+    markers: {
+      raw_len: raw.length,
+      next_data: raw.indexOf('__NEXT_DATA__') >= 0,
+      cloudflare: raw.indexOf('cf-chl') >= 0 || raw.indexOf('Just a moment') >= 0
+    }
+  });
+})()
+"""
+
+CLAN_MEMBERS_FETCH_START = """
+(function(){
+  window.__crClanHTML = 'PENDING';
+  fetch(%s, {credentials: 'include'})
+    .then(function(r){ return r.text(); })
+    .then(function(t){ window.__crClanHTML = String(t); })
+    .catch(function(e){ window.__crClanHTML = 'FETCH_ERROR:' + e; });
+  return JSON.stringify({started: true});
+})()
+"""
+
+# Clan page member list: a.member_link[href^="/player/<TAG>"], text "name #TAG".
+CLAN_MEMBERS_FETCH_POLL = """
+(function(){
+  var html = window.__crClanHTML;
+  if (typeof html === 'undefined' || html === null || html === 'PENDING') {
+    return JSON.stringify({state: 'pending'});
+  }
+  if (String(html).indexOf('FETCH_ERROR:') === 0) {
+    return JSON.stringify({state: 'error', error: String(html)});
+  }
+  var doc = new DOMParser().parseFromString(String(html), 'text/html');
+  var out = [];
+  doc.querySelectorAll('a.member_link[href^="/player/"]').forEach(function(a){
+    var tag = (a.getAttribute('href') || '').replace('/player/', '').split('?')[0].trim();
+    var text = (a.textContent || '').replace(/\\s+/g, ' ').trim();
+    var name = text.split('#')[0].trim();
+    if (tag) out.push({name: name, tag: tag});
+  });
+  var raw = String(html);
+  var notFound = /error 404|page not found/i.test(doc.title || '');
+  return JSON.stringify({
+    state: 'done',
+    title: doc.title || '',
+    count: out.length,
+    members: out.slice(0, 60),
+    notFound: notFound,
+    text: (doc.body ? doc.body.innerText : '').slice(0, 400),
+    markers: {
+      raw_len: raw.length,
+      cloudflare: raw.indexOf('cf-chl') >= 0 || raw.indexOf('Just a moment') >= 0
+    }
+  });
+})()
+"""
+
+
 def _fetch_challenge(d):
     """识别 fetch 返回的 CF 页；无结果时也必须结束轮询并进入过检流程。"""
     d = d or {}
@@ -320,10 +491,13 @@ def _fetch_search(backend, query, wait, solve, attempts):
     if data.get("state") == "error":
         return {"error": str(data.get("error"))}, None
     solved = None
-    if _fetch_challenge(data) and solve:
+    rounds = 0
+    while _fetch_challenge(data) and solve and rounds < 2:
         # fetch 在后台收到挑战时，可见页面可能仍是普通页面；直接调用
         # cloudflare.solve 会误判“当前页面不是校验页”。先把可见页导航到
         # 同一个搜索地址，让求解器看到真实挑战并回灌 clearance，再重试 fetch。
+        # 冷启动浏览器首轮求解常超时，两轮自愈。
+        rounds += 1
         search_url = SEARCH_URL % quote(query)
         backend.navigate_async(search_url)
         _poll(backend, URL_JS,
@@ -337,6 +511,222 @@ def _fetch_search(backend, query, wait, solve, attempts):
             if not isinstance(data, dict) or data.get("state") == "pending":
                 return {"error": "搜索请求超时"}, solved
     return data, solved
+
+
+def _decks_fetch_ready(d):
+    state = d.get("state")
+    if state == "pending":
+        return False
+    if state == "error":
+        return True
+    if _fetch_challenge(d):
+        return True
+    return bool(d.get("decks")) or bool(d.get("empty")) or bool(d.get("notFound"))
+
+
+def _fetch_decks(backend, decks_url, wait, solve, attempts):
+    """静默取卡组页：页内 fetch + DOMParser，不导航不点击。
+
+    fetch 撞上 Cloudflare 挑战时才把可见页导航到同一地址，让求解器过检
+    回灌 clearance，然后重试 fetch。
+    """
+    start_expr = DECKS_FETCH_START % json.dumps(decks_url)
+    poll_expr = DECKS_FETCH_POLL % json.dumps(decks_url)
+    backend.eval_js(start_expr)
+    data = _poll(backend, poll_expr, _decks_fetch_ready,
+                 time.time() + wait, interval=0.3)
+    if not isinstance(data, dict) or data.get("state") == "pending":
+        return {"error": "卡组请求超时"}, None
+    if data.get("state") == "error":
+        return {"error": str(data.get("error"))}, None
+    solved = None
+    rounds = 0
+    while _fetch_challenge(data) and solve and rounds < 2:
+        # 冷启动浏览器首轮求解常超时，两轮自愈。
+        rounds += 1
+        backend.navigate_async(decks_url)
+        _poll(backend, URL_JS,
+              _ready_on(decks_url, lambda d: bool(str(d.get("title", "")).strip())),
+              time.time() + wait)
+        solved = cloudflare.solve(backend, attempts=attempts)
+        if solved.get("solved") or not solved.get("challenge"):
+            backend.eval_js(start_expr)
+            data = _poll(backend, poll_expr, _decks_fetch_ready,
+                         time.time() + wait, interval=0.3)
+            if not isinstance(data, dict) or data.get("state") == "pending":
+                return {"error": "卡组请求超时"}, solved
+    return data, solved
+
+
+def _fetch_clan_fragment(backend, start_tmpl, poll_tmpl, url, ready,
+                         wait, solve, attempts, timeout_msg):
+    """部落搜索/成员页的静默 fetch，挑战时过检重试（与卡组页同一模式）。"""
+    start_expr = start_tmpl % json.dumps(url)
+    poll_expr = poll_tmpl  # 部落 poll 模板无占位符
+    backend.eval_js(start_expr)
+    data = _poll(backend, poll_expr, ready, time.time() + wait, interval=0.3)
+    if not isinstance(data, dict) or data.get("state") == "pending":
+        return {"error": timeout_msg}, None
+    if data.get("state") == "error":
+        return {"error": str(data.get("error"))}, None
+    solved = None
+    rounds = 0
+    while _fetch_challenge(data) and solve and rounds < 2:
+        # 冷启动浏览器首轮求解常超时，两轮自愈。
+        rounds += 1
+        backend.navigate_async(url)
+        _poll(backend, URL_JS,
+              _ready_on(url, lambda d: bool(str(d.get("title", "")).strip())),
+              time.time() + wait)
+        solved = cloudflare.solve(backend, attempts=attempts)
+        if solved.get("solved") or not solved.get("challenge"):
+            backend.eval_js(start_expr)
+            data = _poll(backend, poll_expr, ready,
+                         time.time() + wait, interval=0.3)
+            if not isinstance(data, dict) or data.get("state") == "pending":
+                return {"error": timeout_msg}, solved
+    return data, solved
+
+
+def _clan_search_ready(d):
+    state = d.get("state")
+    if state == "pending":
+        return False
+    if state == "error":
+        return True
+    if _fetch_challenge(d):
+        return True
+    if d.get("results"):
+        return True
+    text = str(d.get("text", ""))
+    return "no clan" in text.lower() or "没有" in text
+
+
+def _clan_members_ready(d):
+    state = d.get("state")
+    if state == "pending":
+        return False
+    return True  # 成员列表随页面服务端渲染，一次解析即终态（含挑战标记）
+
+
+def _member_matches(query, member_name):
+    q, m = _norm(query), _norm(member_name)
+    if not q or not m:
+        return False
+    if q == m or q in m or m in q:
+        return True
+    return difflib.SequenceMatcher(None, q, m).ratio() >= 0.6
+
+
+def _deck_via_clan(backend, query, clan, wait, solve, attempts, trail=None):
+    """部落优先路径：部落搜索 → 成员列表 → 按名字配成员。
+
+    全程页内 fetch 静默完成；命中后跳最终卡组页。成功（或成员命中但无卡组）
+    返回完整响应，找不到返回 None 让调用方降级到人名搜索。trail 是可选的
+    调试轨迹列表，逐步记录部落路径看到了什么。
+    """
+
+    def _note(**kv):
+        if trail is not None:
+            trail.append(kv)
+
+    if not _ensure_origin(backend, wait, solve, attempts):
+        _note(stage="origin", ok=False)
+        return None
+    if str(clan).startswith("#"):
+        clan_candidates = [{"name": "", "tag": str(clan).lstrip("#")}]
+        clan_solved = None
+    else:
+        url = CLAN_SEARCH_URL % quote(str(clan))
+        data, clan_solved = _fetch_clan_fragment(
+            backend, CLAN_SEARCH_FETCH_START, CLAN_SEARCH_FETCH_POLL,
+            url, _clan_search_ready, wait, solve, attempts, "部落搜索请求超时")
+        if not isinstance(data, dict) or data.get("error"):
+            _note(stage="clan_search", error=str(data.get("error")))
+            return None
+        results = data.get("results") or []
+        _note(stage="clan_search", count=len(results),
+              markers=data.get("markers"), title=data.get("title", ""))
+        # 结果按奖杯排序，目标部落可能排得很靠后：名字对得上的优先试，
+        # 其余的作后备（最终以成员名匹配为准，多试几个部落是安全的）。
+        hit = [r for r in results
+               if _clan_match(clan, r.get("name", ""), r.get("tag", ""))]
+        rest = [r for r in results if r not in hit]
+        clan_candidates = (hit + rest)[:6]
+        if hit:
+            _note(stage="clan_named", clans=[r.get("name") for r in hit[:5]])
+    clans_tried = []
+    q = _norm(query)
+    for cand in clan_candidates:
+        ctag = (cand.get("tag") or "").strip()
+        if not ctag:
+            continue
+        murl = CLAN_URL % ctag
+        mdata, _s = _fetch_clan_fragment(
+            backend, CLAN_MEMBERS_FETCH_START, CLAN_MEMBERS_FETCH_POLL,
+            murl, _clan_members_ready, wait, solve, attempts, "部落成员请求超时")
+        if not isinstance(mdata, dict) or mdata.get("error"):
+            _note(stage="members", clan=ctag, error=str(mdata.get("error"))
+                  if isinstance(mdata, dict) else "no data")
+            continue
+        members = mdata.get("members") or []
+        clans_tried.append({"clan": cand.get("name") or ctag, "tag": ctag,
+                            "members": len(members)})
+        _note(stage="members", clan=ctag, count=len(members),
+              names=[m.get("name") for m in members[:8]])
+        best, best_ratio = None, 0.0
+        for mem in members:
+            ratio = difflib.SequenceMatcher(None, q, _norm(mem.get("name", ""))).ratio()
+            if ratio > best_ratio and _member_matches(query, mem.get("name", "")):
+                best, best_ratio = mem, ratio
+        if not best:
+            continue
+        member_tag = (best.get("tag") or "").strip()
+        if not member_tag:
+            continue
+        decks_url = PLAYER_URL % member_tag
+        data, solved = _fetch_decks(backend, decks_url, wait, solve, attempts)
+        if solved is None:
+            solved = clan_solved
+        _final_jump(backend, decks_url, wait)
+        head = {
+            "ok": True, "query": query, "clan": clan,
+            "matched": {
+                "name": best.get("name", ""),
+                "tag": "#" + member_tag.lstrip("#"),
+                "clan": {"name": cand.get("name", ""), "tag": ctag},
+                "player_url": "https://royaleapi.com/player/%s" % member_tag,
+                "mode": "clan",
+            },
+            "via_clan": {"clans_tried": clans_tried,
+                         "member_ratio": round(best_ratio, 3)},
+        }
+        if solved is not None:
+            head["cloudflare"] = solved
+        if isinstance(data, dict) and not data.get("error"):
+            decks = data.get("decks") or []
+            if decks:
+                head["deck"] = decks[0]
+                head["decks"] = decks
+                return head
+            head["ok"] = False
+            head["error"] = "该成员最近没有可显示的卡组"
+            return head
+        head["ok"] = False
+        head["error"] = str((data or {}).get("error") or "该成员卡组页打不开")
+        return head
+    return None
+
+
+def _final_jump(backend, decks_url, wait):
+    """结果命中后把可见页跳到该玩家的卡组页（纯展示，失败不影响查询）。"""
+    try:
+        backend.navigate_async(decks_url)
+        _poll(backend, URL_JS,
+              _ready_on(decks_url, lambda d: bool(str(d.get("title", "")).strip())),
+              time.time() + min(wait, 10.0))
+    except Exception:
+        pass
 
 
 def _click(backend, selector, index=0):
@@ -419,10 +809,14 @@ def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
                  direct=False):
     """按玩家名（或 #tag）查最近卡组。
 
-    clan 可选：部落名或 #部落标签，用来在同名玩家之间筛人（按卡组页头部核对）；
-    未给 clan 时优先取名字精确匹配的结果，没有才退回第 index 个。human=True 时按真人方式点结果、
-    点 Decks 标签逐条查看，human=False 直接按 URL 打开。direct=True 时搜索改为页面内
-    fetch 静默完成（不导航、不点击），UI 只在最后打开目标玩家的卡组页。
+    clan 可选：部落名或 #部落标签。带 clan 时走部落优先：部落搜索 → 成员列表
+    → 成员名字与玩家名模糊匹配（matched.mode = "clan"），部落路径失败才降级到
+    人名搜索并在同名玩家之间按卡组页头部落筛人；未给 clan 时直接人名搜索，
+    优先取名字精确匹配的结果，没有才退回第 index 个。human=True 时按真人方式
+    点结果、点 Decks 标签逐条查看，human=False 直接按 URL 打开。direct=True 时
+    全程页内 fetch 静默完成（搜索、成员、卡组页都是 GET + DOMParser，不导航、
+    不点击、不碰鼠标）；可见浏览器只在 fetch 撞上 Cloudflare 挑战时出场过检，
+    命中后最后跳一次目标玩家的卡组页。
     """
     query = str(name or "").strip()
     if not query:
@@ -438,6 +832,16 @@ def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
     elif query.startswith("Y") and len(query) == 9 and query.upper() == query:
         # 直接给了不带 # 的 tag
         tag = query.upper()
+
+    # 部落优先：认出部落就直接部落搜索 → 成员列表 → 按名字配成员；tag 直查
+    # 时 tag 本身已唯一，不走这条路。部落路径失败（搜不到部落/成员）才降级到
+    # 下面的人名搜索。
+    clan_trail = []
+    if clan and not tag:
+        via_clan = _deck_via_clan(backend, query, clan, wait, solve, attempts,
+                                  trail=clan_trail)
+        if via_clan is not None:
+            return via_clan
 
     candidates = []
     searched = False
@@ -505,6 +909,11 @@ def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
                 data, cand_solved = _open(backend, player_url, DECKS_JS,
                                           _decks_ready, cand_wait,
                                           solve, attempts)
+        elif direct:
+            data, cand_solved = _fetch_decks(backend, player_url,
+                                             cand_wait, solve, attempts)
+            if isinstance(data, dict) and not data.get("error"):
+                mode = "fetch"
         else:
             data, cand_solved = _open(backend, player_url, DECKS_JS,
                                       _decks_ready, cand_wait,
@@ -542,6 +951,11 @@ def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
     if chosen is None:
         if clan:
             error = "没找到部落匹配的玩家"
+            if clan_trail:
+                return {"ok": False, "error": error, "query": query,
+                        "clan": clan, "checked": checked, "title":
+                        (data or {}).get("title", ""),
+                        "clan_trail": clan_trail}
         elif searched:
             error = "搜索结果第 %d 条打不开或没有卡组" % (start + 1)
         else:
@@ -553,6 +967,9 @@ def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
                 "title": (data or {}).get("title", "")}
 
     decks = data.get("decks") or []
+    if direct:
+        # Token 直查模式：数据已静默取回，最后把可见页跳到结果卡组页。
+        _final_jump(backend, PLAYER_URL % cand_tag, wait)
     if not decks:
         return {"ok": False, "error": "该玩家最近没有可显示的卡组",
                 "query": query, "tag": "#" + cand_tag, "clan": clan,
