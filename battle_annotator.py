@@ -221,9 +221,9 @@ class BattleRecognizer:
     def _normalized(text: str) -> str:
         return re.sub(r"\s+", "", text).lower()
 
-    def _ocr_top(self, frame: np.ndarray) -> list[TextBox]:
+    def _ocr_top(self, frame: np.ndarray, band: float = 0.26) -> list[TextBox]:
         height, width = frame.shape[:2]
-        top = frame[: int(height * 0.26)]
+        top = frame[: int(height * band)]
         scale = min(2.0, max(1.0, 1000.0 / max(1, width)))
         if scale > 1.01:
             enlarged = cv2.resize(top, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
@@ -550,7 +550,23 @@ class BattleRecognizer:
                 best_pair = (name, clan)
         return best_pair
 
+    # Card strip region start, as a fraction of the game area height. The
+    # fullscreen layout anchors the strip here, which lets a split-screen
+    # frame be unwarped: measuring the strip's position yields the top edge
+    # of the game area.
+    CARD_STRIP_FRACTION = 0.78
+
     def detect(self, frame: np.ndarray) -> dict:
+        result = self._detect_layout(frame)
+        if not result["battle"]:
+            split = self._detect_split_screen(frame)
+            if split is not None:
+                return split
+        return result
+
+    def _detect_layout(
+        self, frame: np.ndarray, boxes: list[TextBox] | None = None
+    ) -> dict:
         card_ok, card_blue_ratio = self.card_strip_gate(frame)
         result = {
             "battle": False,
@@ -565,7 +581,8 @@ class BattleRecognizer:
         if not card_ok:
             return result
 
-        boxes = self._ocr_top(frame)
+        if boxes is None:
+            boxes = self._ocr_top(frame)
         timer_ok, timer_text, timer_label = self._find_timer(frame, boxes)
         pair = None
         if not timer_ok:
@@ -586,18 +603,12 @@ class BattleRecognizer:
         result["timer"] = timer_ok
         result["timer_text"] = timer_text
         result["_timer_label"] = timer_label
-        result["battle"] = False
-        if not card_ok:
-            return result
 
         if pair is None:
             pair = self._find_opponent_pair(frame, boxes)
         if pair and (pair[0].text in self.UI_LABELS or pair[1].text in self.UI_LABELS):
-            pair = None
-            result["battle"] = False
             return result
         if pair and not self._badge_slot_present(frame, pair[0], pair[1]):
-            result["battle"] = False
             return result
         if pair:
             name, clan = pair
@@ -613,6 +624,109 @@ class BattleRecognizer:
             }
             result["battle"] = True
         return result
+
+    def _detect_split_screen(self, frame: np.ndarray) -> dict | None:
+        """Retry detection when the game fills only the lower part of the stream.
+
+        Split-screen phones put another app (e.g. the deck quick-view page)
+        above the game at any ratio, so the opponent plate can sit almost
+        anywhere between the game top and the card strip. Instead of guessing
+        the exact game top — anchor noise gets amplified by the strip
+        geometry — try a ladder of scan bands and run the normal pair
+        verification on the full-frame boxes. The standard band keeps the
+        behaviour validated on moderate splits; the wide fallback adapts to
+        any ratio (a ~0.28..0.75 game fraction puts the plate within
+        0.20H..0.68H) without feeding arena noise to frames the standard
+        band already settles. The strip anchor provides per-band floors that
+        drop quick-view page text above the game.
+        """
+        height, width = frame.shape[:2]
+        if height <= round(width * 1.2):
+            return None
+        anchor = self._strip_anchor(frame)
+        if anchor < 0:
+            return None
+        prior = (anchor - self.CARD_STRIP_FRACTION * height) / (
+            1.0 - self.CARD_STRIP_FRACTION
+        )
+        y1 = min(height, int(height * 0.68))
+        bands = (
+            (
+                int(height * 0.37),
+                y1,
+                max(int(height * 0.25), int(prior - height * 0.22)),
+            ),
+            (
+                int(height * 0.20),
+                y1,
+                max(int(height * 0.18), int(prior - height * 0.30)),
+            ),
+        )
+        fallback = None
+        for y0, band_y1, floor in bands:
+            if band_y1 - y0 < 40:
+                continue
+            boxes = self._ocr_top(frame[y0:band_y1], band=1.0)
+            boxes = [
+                TextBox([b.x1, b.y1 + y0, b.x2, b.y2 + y0], b.text, b.confidence)
+                for b in boxes
+            ]
+            boxes = [b for b in boxes if b.y2 > floor]
+            if not boxes:
+                continue
+            sub = self._detect_layout(frame, boxes=boxes)
+            if not sub["battle"]:
+                continue
+            name_box = (sub.get("name") or {}).get("box")
+            if (
+                fallback is None
+                and y0 == bands[0][0]
+                and name_box
+                and name_box[1] - y0 < int(height * 0.02)
+            ):
+                # The name box sits flush against the standard band top —
+                # its glyphs are likely cut. Retry with the wide band, which
+                # covers the plate in full, before trusting this read.
+                fallback = (sub, floor)
+                continue
+            sub["split_offset"] = floor
+            return sub
+        if fallback is not None:
+            sub, floor = fallback
+            sub["split_offset"] = floor
+            return sub
+        return None
+
+    def _strip_anchor(self, frame: np.ndarray) -> int:
+        """Row of the blue-dense card-strip band that reaches the frame bottom.
+
+        Uses a blue-dense threshold (>= 0.26 coverage) so sparse blue arena
+        elements — rivers, health bars, blue towers — cannot extend the band
+        upward. Returns -1 when the frame has no bottom-anchored blue band.
+        """
+        height, width = frame.shape[:2]
+        rows = 480
+        scale = rows / max(1, height)
+        small = cv2.resize(
+            frame, (max(1, round(width * scale)), rows), interpolation=cv2.INTER_AREA
+        )
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        blue = cv2.inRange(hsv, (88, 55, 35), (135, 255, 255))
+        coverage = (blue > 0).mean(axis=1)
+        bottom_start = int(rows * 0.85)
+        bottom = coverage[bottom_start:]
+        if float(np.mean(bottom >= 0.15)) < 0.20:
+            return -1
+        dense_rows = [
+            bottom_start + i
+            for i in range(len(bottom))
+            if bottom[i] >= 0.26 and any(bottom[i + 1:i + 6] >= 0.26)
+        ]
+        if not dense_rows:
+            dense_rows = [bottom_start + i for i in range(len(bottom)) if bottom[i] >= 0.26]
+        if not dense_rows:
+            return -1
+        return round(dense_rows[0] / (rows - 1) * (height - 1))
 
 
 def padded_box(box: list[int], width: int, height: int) -> tuple[int, int, int, int]:
