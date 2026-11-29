@@ -1387,7 +1387,7 @@ class CrDeckInspectorApp:
         try:
             if self.quick_view is not None:
                 snap = self.quick_view.snapshot()
-                if snap["cards"] and snap["name"] == name:
+                if snap["decks"] and snap["name"] == name:
                     return
         except Exception:
             pass

@@ -42,7 +42,8 @@ class QuickViewServer:
         self._httpd = None
         self._thread = None
         self._lock = threading.Lock()
-        self._data = {"name": "", "clan": "", "status": "", "cards": []}
+        # decks: 玩家页最近的多套卡组（第 0 套是最新一把用的），供页面翻页。
+        self._data = {"name": "", "clan": "", "status": "", "decks": []}
 
     @property
     def running(self):
@@ -79,34 +80,42 @@ class QuickViewServer:
         clan = matched.get("clan") or {}
         deck = payload.get("deck") or {}
         raw_cards = deck.get("cards") if isinstance(deck, dict) else deck
-        cards = []
-        for card in (raw_cards or [])[:8]:
-            if isinstance(card, dict):
-                name = str(card.get("name") or "")
-                image = str(card.get("src") or "")
-            else:
-                name = str(card)
-                image = ""
-            if image:
-                image = urljoin("https://royaleapi.com", image)
-                if urlsplit(image).scheme not in ("http", "https"):
+        raw_decks = payload.get("decks")
+        if not isinstance(raw_decks, list) or not raw_decks:
+            raw_decks = [raw_cards] if raw_cards else []
+        decks = []
+        for src_deck in raw_decks[:6]:
+            cards = src_deck.get("cards") if isinstance(src_deck, dict) else src_deck
+            conv = []
+            for card in (cards or [])[:8]:
+                if isinstance(card, dict):
+                    name = str(card.get("name") or "")
+                    image = str(card.get("src") or "")
+                else:
+                    name = str(card)
                     image = ""
-            if image:
-                # Same-origin proxy URL: direct royaleapi images are refused
-                # by their Cross-Origin-Resource-Policy header.
-                image = "/card?u=" + quote(image, safe="")
-            cards.append({"name": name, "src": image})
+                if image:
+                    image = urljoin("https://royaleapi.com", image)
+                    if urlsplit(image).scheme not in ("http", "https"):
+                        image = ""
+                if image:
+                    # Same-origin proxy URL: direct royaleapi images are
+                    # refused by their Cross-Origin-Resource-Policy header.
+                    image = "/card?u=" + quote(image, safe="")
+                conv.append({"name": name, "src": image})
+            if conv:
+                decks.append(conv)
         data = {
             "name": str(matched.get("name") or payload.get("query") or ""),
             "clan": str(clan.get("name") or "") if isinstance(clan, dict) else str(clan),
-            "cards": cards,
+            "decks": decks,
             "status": str(payload.get("status") or ""),
         }
         with self._lock:
             old = self._data
             # 已显示完整卡组时，任何无卡组的更新（查询中占位、失败、误识别
             # 名字触发的新查询）都不冲掉它；带卡组的新结果才整体替换。
-            if old["cards"] and not data["cards"]:
+            if old["decks"] and not data["decks"]:
                 return
             self._data = data
 
@@ -115,7 +124,7 @@ class QuickViewServer:
             data = self._data
             return {"name": data["name"], "clan": data["clan"],
                     "status": data["status"],
-                    "cards": [dict(card) for card in data["cards"]]}
+                    "decks": [[dict(card) for card in d] for d in data["decks"]]}
 
     def state_json(self) -> str:
         return json.dumps(self.snapshot(), ensure_ascii=True)
@@ -123,11 +132,11 @@ class QuickViewServer:
     def render(self):
         data = self.snapshot()
         cards = []
-        if not data["cards"] and data["name"]:
+        if not data["decks"] and data["name"]:
             # Named but no deck yet: show the streamed lookup stage.
             cards.append('<div class="pending">%s</div>' % html.escape(
                 data["status"] or "查询中…"))
-        for card in data["cards"][:8]:
+        for card in (data["decks"][0] if data["decks"] else [])[:8]:
             name = html.escape(card["name"])
             image = ""
             if card["src"]:
@@ -138,6 +147,10 @@ class QuickViewServer:
         return PAGE_TEMPLATE % {
             "name": html.escape(data["name"]),
             "clan": html.escape(data["clan"]),
+            "page": ('<span class="cur">1</span><span class="bar"></span>'
+                     '<span class="tot">%d</span>' % len(data["decks"])) if data["decks"] else "",
+            "navhidden": "" if data["decks"] else " hidden",
+            "nextdis": "" if len(data["decks"]) > 1 else " disabled",
             "cards": "".join(cards),
         }
 
@@ -197,29 +210,56 @@ PAGE_TEMPLATE = """<!doctype html>
 body{font-family:Arial,"Microsoft YaHei",sans-serif}
 /* Fixed-size stage scaled to fit the real viewport: the whole deck always
    stays fully visible, however small the display slot is. */
-main{position:absolute;left:0;top:0;transform-origin:0 0;width:900px;padding:20px}
-h1{margin:0;text-align:center;font-size:40px;line-height:1.2}
-.clan{min-height:1.4em;margin:8px 0 20px;text-align:center;color:#aebdce;font-size:22px}
-.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+main{position:absolute;left:0;top:0;transform-origin:0 0;width:900px;padding:20px;display:flex;flex-direction:column}
+/* Tall layout: one header row — < button | [name+clan stacked, right-aligned |
+   page number] | > button — with the deck grid below. */
+.cards{order:2;margin-top:18px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.who{order:1;display:flex;align-items:center;justify-content:center;gap:12px}
+.id{display:flex;align-items:center;gap:14px;min-width:0}
+.nc{display:flex;flex-direction:column;align-items:flex-end;min-width:0;text-align:right}
+.nc h1{margin:0;font-size:40px;line-height:1.2;overflow-wrap:anywhere}
+.nc .clan{min-height:1.4em;margin:6px 0 0;color:#aebdce;font-size:22px;overflow-wrap:anywhere}
+.page{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;gap:3px;color:#aebdce}
+.page .cur{font-size:22px;line-height:1;color:#f5f7fa}
+.page .bar{width:22px;height:2px;background:#3a4656}
+.page .tot{font-size:14px;line-height:1}
+.nav{flex:0 0 auto;width:44px;height:56px;padding:0;border:none;background:none;color:#aebdce;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.nav svg{width:26px;height:26px;display:block}
+.nav:disabled{opacity:.25;cursor:default}
 .card{min-width:0;margin:0}.card img{display:block;width:100%%;aspect-ratio:5/6;object-fit:contain}
 figcaption{overflow:hidden;text-align:center;color:#e6edf3;font-size:14px;line-height:1.25}
 .cards .pending{grid-column:1/-1;text-align:center;color:#aebdce;font-size:18px;padding:40px 0}
-/* Wider than tall: name+clan stay in plain flow as an inline-block on the
-   left (clan hugs the name), only the cards are a grid (inline-grid) beside
-   them on the right. */
+/* Wider than tall: who is the left column — name+clan at the top
+   (left-aligned), the pager (上, page, 下) pinned to the column bottom;
+   the cards grid fills the rest on the right. */
 @media (orientation:landscape){
-main{width:1240px}
-.who{display:inline-block;width:280px;vertical-align:top;text-align:left}
-h1{font-size:34px;overflow-wrap:anywhere;text-align:left}
-.clan{margin:10px 0 0;font-size:20px;overflow-wrap:anywhere;text-align:left}
-.cards{display:inline-grid;width:calc(100%% - 298px);vertical-align:top;margin-left:18px}
+main{width:1240px;flex-direction:row;align-items:stretch;gap:18px}
+.who{flex:0 0 auto;width:280px;margin-top:0;flex-direction:column;align-items:stretch;justify-content:flex-start;container-type:size}
+.id{display:contents}
+.nc{order:1;align-items:flex-start;width:100%%;text-align:left}
+.nc h1{font-size:34px}
+.nc .clan{margin-top:10px;font-size:20px}
+.nav{order:2;width:100%%;flex:1;align-items:center}
+/* cqh: pager icons and page number scale with the column height, keeping
+   their relative sizes constant; the px values are the fallback. */
+.nav svg{width:7cqh;height:7cqh;margin:0 auto;transform:rotate(90deg)}
+.page{order:3;width:100%%;margin:0;flex:1;flex-direction:row;align-items:center;justify-content:center}
+.page .bar{display:none}
+.page .cur{font-size:10cqh}
+.page .cur::after{content:"/";margin:0 9px;color:#aebdce;font-size:9cqh}
+.page .tot{font-size:9cqh}
+.nav.next{order:4}
+.cards{order:1;flex:1;width:auto;margin-top:0}
 }
 </style>
 </head>
 <body><main id="stage">
 <div class="who">
+<button class="nav prev" id="prev"%(navhidden)s disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div class="id"><div class="nc">
 <h1 id="pname">%(name)s</h1>
 <div class="clan" id="pclan">%(clan)s</div>
+</div><div class="page" id="ppage">%(page)s</div>
+</div><button class="nav next" id="next"%(navhidden)s%(nextdis)s><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
 </div><div class="cards" id="pcards">%(cards)s</div>
 </main>
 <script>
@@ -256,6 +296,30 @@ h1{font-size:34px;overflow-wrap:anywhere;text-align:left}
     fig.appendChild(cap);
     return fig;
   }
+  // decks[0] is what the latest battle used; the player often rotates a few
+  // maxed decks, so the page keeps all of them and flips locally — flipping
+  // never touches the data, so the poll dedupe (lastSig) leaves it alone.
+  var decks=[],deckIdx=0;
+  var prevBtn=document.getElementById('prev'),nextBtn=document.getElementById('next');
+  function renderDeck(){
+    var box=document.getElementById('pcards');
+    var fresh=document.createDocumentFragment();
+    (decks[deckIdx]||[]).forEach(function(c){fresh.appendChild(card(c));});
+    box.innerHTML='';
+    box.appendChild(fresh);
+    var pg=document.getElementById('ppage');
+    pg.innerHTML='';
+    if(decks.length){
+      var cur=document.createElement('span');cur.className='cur';cur.textContent=deckIdx+1;
+      var bar=document.createElement('span');bar.className='bar';
+      var tot=document.createElement('span');tot.className='tot';tot.textContent=decks.length;
+      pg.appendChild(cur);pg.appendChild(bar);pg.appendChild(tot);
+    }
+    prevBtn.hidden=false;nextBtn.hidden=false;
+    prevBtn.disabled=deckIdx<=0;
+    nextBtn.disabled=deckIdx>=decks.length-1;
+    fit();
+  }
   var lastSig=null;
   function apply(d){
     var sig=JSON.stringify(d);
@@ -263,21 +327,30 @@ h1{font-size:34px;overflow-wrap:anywhere;text-align:left}
     lastSig=sig;
     document.getElementById('pname').textContent=d.name||'';
     document.getElementById('pclan').textContent=d.clan||'';
-    var box=document.getElementById('pcards');
-    var cards=(d.cards||[]).slice(0,8);
-    var fresh=document.createDocumentFragment();
-    if(!cards.length&&d.name){
+    decks=d.decks||[];
+    deckIdx=0;
+    if(!decks.length&&d.name){
       // Named but no deck yet: show the streamed lookup stage.
       var p=document.createElement('div');
       p.className='pending';
       p.textContent=d.status||'查询中…';
-      fresh.appendChild(p);
+      var box=document.getElementById('pcards');
+      box.innerHTML='';
+      box.appendChild(p);
+      document.getElementById('ppage').textContent='';
+      prevBtn.hidden=true;nextBtn.hidden=true;
+      prevBtn.disabled=true;nextBtn.disabled=true;
+      fit();
+      return;
     }
-    cards.forEach(function(c){fresh.appendChild(card(c));});
-    box.innerHTML='';
-    box.appendChild(fresh);
-    fit();
+    renderDeck();
   }
+  prevBtn.addEventListener('click',function(){
+    if(deckIdx>0){deckIdx--;renderDeck();}
+  });
+  nextBtn.addEventListener('click',function(){
+    if(deckIdx<decks.length-1){deckIdx++;renderDeck();}
+  });
   function poll(){
     fetch('/state.json',{cache:'no-store'})
       .then(function(r){return r.json();})
