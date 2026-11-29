@@ -25,6 +25,18 @@ CHALLENGE_TITLES = ("just a moment", "请稍候", "attention required",
 SEARCH_RESULT_SELECTOR = ".player_search_results__result_container a.header"
 URL_JS = "JSON.stringify({url: location.href, title: document.title})"
 
+# 查询进行到哪一步了。deck_by_name 开跑时由调用方注入 progress 回调（流式
+# 响应把每一步写成一行 JSON），内部函数直接 _emit 汇报，不用层层传参。
+_progress = None
+
+
+def _emit(text):
+    if _progress is not None:
+        try:
+            _progress(str(text))
+        except Exception:
+            pass
+
 SEARCH_JS = """
 (function(){
   var out = [];
@@ -206,6 +218,7 @@ def _open(backend, url, expr, ready, wait, solve, attempts):
         data = {"error": "页面未加载到目标地址", "url": data.get("url", "")}
     solved = None
     if _challenge((data or {}).get("title", ""), (data or {}).get("text", "")) and solve:
+        _emit("页面撞上人机校验，正在过检…")
         solved = cloudflare.solve(backend, attempts=attempts)
         if solved.get("solved") or not solved.get("challenge"):
             backend.navigate_async(url)
@@ -503,6 +516,7 @@ def _fetch_search(backend, query, wait, solve, attempts):
         _poll(backend, URL_JS,
               _ready_on(search_url, lambda d: bool(str(d.get("title", "")).strip())),
               time.time() + wait)
+        _emit("搜索撞上人机校验，正在过检…")
         solved = cloudflare.solve(backend, attempts=attempts)
         if solved.get("solved") or not solved.get("challenge"):
             backend.eval_js(start_expr)
@@ -548,6 +562,7 @@ def _fetch_decks(backend, decks_url, wait, solve, attempts):
         _poll(backend, URL_JS,
               _ready_on(decks_url, lambda d: bool(str(d.get("title", "")).strip())),
               time.time() + wait)
+        _emit("卡组页撞上人机校验，正在过检…")
         solved = cloudflare.solve(backend, attempts=attempts)
         if solved.get("solved") or not solved.get("challenge"):
             backend.eval_js(start_expr)
@@ -578,6 +593,7 @@ def _fetch_clan_fragment(backend, start_tmpl, poll_tmpl, url, ready,
         _poll(backend, URL_JS,
               _ready_on(url, lambda d: bool(str(d.get("title", "")).strip())),
               time.time() + wait)
+        _emit("页面撞上人机校验，正在过检…")
         solved = cloudflare.solve(backend, attempts=attempts)
         if solved.get("solved") or not solved.get("challenge"):
             backend.eval_js(start_expr)
@@ -630,6 +646,7 @@ def _deck_via_clan(backend, query, clan, wait, solve, attempts, trail=None):
         if trail is not None:
             trail.append(kv)
 
+    _emit("正在打开 royaleapi…")
     if not _ensure_origin(backend, wait, solve, attempts):
         _note(stage="origin", ok=False)
         return None
@@ -637,6 +654,7 @@ def _deck_via_clan(backend, query, clan, wait, solve, attempts, trail=None):
         clan_candidates = [{"name": "", "tag": str(clan).lstrip("#")}]
         clan_solved = None
     else:
+        _emit("正在搜索部落 %s…" % clan)
         url = CLAN_SEARCH_URL % quote(str(clan))
         data, clan_solved = _fetch_clan_fragment(
             backend, CLAN_SEARCH_FETCH_START, CLAN_SEARCH_FETCH_POLL,
@@ -661,6 +679,7 @@ def _deck_via_clan(backend, query, clan, wait, solve, attempts, trail=None):
         ctag = (cand.get("tag") or "").strip()
         if not ctag:
             continue
+        _emit("正在部落 %s 里找 %s…" % (cand.get("name") or "#" + ctag, query))
         murl = CLAN_URL % ctag
         mdata, _s = _fetch_clan_fragment(
             backend, CLAN_MEMBERS_FETCH_START, CLAN_MEMBERS_FETCH_POLL,
@@ -684,6 +703,7 @@ def _deck_via_clan(backend, query, clan, wait, solve, attempts, trail=None):
         member_tag = (best.get("tag") or "").strip()
         if not member_tag:
             continue
+        _emit("正在拉取 %s 的卡组…" % query)
         decks_url = PLAYER_URL % member_tag
         data, solved = _fetch_decks(backend, decks_url, wait, solve, attempts)
         if solved is None:
@@ -752,6 +772,7 @@ def _human_open(backend, result_index, tag, wait, solve, attempts):
     if _challenge(data.get("title", "")):
         if not solve:
             return None
+        _emit("页面撞上人机校验，正在过检…")
         cloudflare.solve(backend, attempts=attempts)
         data = _poll(backend, URL_JS, ready, time.time() + wait)
         if not isinstance(data, dict) or data.get("error"):
@@ -775,6 +796,7 @@ def _human_open(backend, result_index, tag, wait, solve, attempts):
                  time.time() + wait)
     solved = None
     if _challenge((data or {}).get("title", ""), (data or {}).get("text", "")) and solve:
+        _emit("卡组页撞上人机校验，正在过检…")
         solved = cloudflare.solve(backend, attempts=attempts)
         if solved.get("solved") or not solved.get("challenge"):
             data = _poll(backend, DECKS_JS, _ready_on(decks_url, _decks_ready),
@@ -806,7 +828,7 @@ def _back_to_search(backend, search_url, wait):
 
 def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
                  wait=12.0, solve=True, attempts=2, human=True,
-                 direct=False):
+                 direct=False, progress=None):
     """按玩家名（或 #tag）查最近卡组。
 
     clan 可选：部落名或 #部落标签。带 clan 时走部落优先：部落搜索 → 成员列表
@@ -821,6 +843,8 @@ def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
     query = str(name or "").strip()
     if not query:
         raise ValueError("缺少 name 参数")
+    global _progress
+    _progress = progress
     wait = max(2.0, min(float(wait), 60.0))
     index = max(0, int(index))
     max_candidates = max(1, min(int(max_candidates), 20))
@@ -849,6 +873,7 @@ def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
     start = 0
     if not tag:
         searched = True
+        _emit("正在搜索名字 %s…" % query)
         url = SEARCH_URL % quote(query)
         if direct:
             if not _ensure_origin(backend, wait, solve, attempts):
@@ -880,6 +905,7 @@ def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
         # 他们的卡组就是答非所问。clan 才有逐条核对的理由。
         scan = candidates[start:start + (max_candidates if clan else 1)]
     else:
+        _emit("正在拉取 %s 的卡组…" % query)
         chosen = {"name": query.lstrip("#"), "tag": "#" + tag,
                   "href": "/player/" + tag}
         candidates = [chosen]
@@ -895,6 +921,7 @@ def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
             cand.get("href", "").split("/player/")[-1]
         if not cand_tag:
             continue
+        _emit("正在拉取 %s 的卡组…" % (cand.get("name") or query))
         player_url = PLAYER_URL % cand_tag
         cand_wait = wait if pos == 0 else min(wait, 6.0)
         cand_solved = None

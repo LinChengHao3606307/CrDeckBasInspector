@@ -193,6 +193,7 @@ class CrDeckInspectorApp:
         self._ocr_events: queue.Queue[tuple[str, str]] = queue.Queue()
         self._last_ocr_at = 0.0
         self._lookup_busy = False
+        self._card_name_traps = self._load_card_name_traps()
         # Most recent name/clan boxes, drawn on the live preview as bboxes.
         self._live_pair: dict | None = None
         self._live_pair_at = 0.0
@@ -1337,9 +1338,59 @@ class CrDeckInspectorApp:
             return ""
         return value
 
+    # OCR 偶尔把对手打出的卡名读成对手名字（放蝙蝠时把"蝙蝠"当成名字），
+    # 这些名字不发起查询。主表是 card_names_i18n.json（RoyaleAPI 官方多语言
+    # 卡名，全量 120 张 × 游戏全部 21 种语言，2338 个名字）。全等匹配，真名
+    # 带后缀（如"蝙蝠侠"）不受影响；代价是真名恰好撞上某种语言卡名的对手
+    # 会被跳过（比如英文玩家叫 Knight）。
+    # 数据文件加载失败时用下面这份中文兜底表。
+    _CARD_NAME_TRAPS = frozenset({
+        "蝙蝠", "亡灵", "骷髅", "哥布林", "投矛手", "哥布林飞桶", "弓箭手",
+        "火枪手", "迷你皮卡", "皮卡超人", "骑士", "巨人", "女武神", "飞龙宝宝",
+        "法师", "女巫", "骷髅军团", "炸弹人", "火球", "箭矢", "小闪电",
+        "闪电", "滚木", "雪球", "火箭", "冰冻", "气球兵", "野猪骑士",
+        "熔岩猎犬", "矿工", "渔夫", "猎人", "皇家幽灵", "超级骑士",
+        "皇家巨人", "戈仑石人", "王子", "黑暗王子", "骷髅飞龙", "凤凰",
+        "亡灵大军", "哥布林小屋", "骷髅墓碑", "加农炮", "特斯拉",
+        "地狱之塔", "炸弹塔", "烈焰精灵", "冰雪精灵", "电击法术",
+    })
+
+    # card_names_i18n.json 里每个卡条目的语言字段（游戏支持的全部语言）。
+    _TRAP_LANG_FIELDS = (
+        "en", "fr", "de", "es", "it", "nl", "no", "tr", "jp", "kr", "ru",
+        "ar", "pt", "cn", "cnt", "fa", "id", "ms", "th", "fi", "vi",
+    )
+
+    def _load_card_name_traps(self) -> frozenset:
+        """全部语言的官方卡名，并上内置中文兜底表。"""
+        names = set(self._CARD_NAME_TRAPS)
+        try:
+            path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "card_names_i18n.json")
+            with open(path, encoding="utf-8") as handle:
+                cards = json.load(handle)
+            for entry in cards.values():
+                for field in self._TRAP_LANG_FIELDS:
+                    value = str(entry.get(field) or "").strip()
+                    if value:
+                        names.add(value)
+        except Exception:
+            pass
+        return frozenset(names)
+
     def _start_deck_lookup(self, name: str, clan: str) -> None:
         if self._lookup_busy:
             return
+        if (name or "").strip() in self._card_name_traps:
+            return
+        # 同一个名字已经查到完整卡组就不重查（战斗检测抖动会重复触发边沿）。
+        try:
+            if self.quick_view is not None:
+                snap = self.quick_view.snapshot()
+                if snap["cards"] and snap["name"] == name:
+                    return
+        except Exception:
+            pass
         self._lookup_busy = True
         threading.Thread(
             target=self._lookup_deck_worker,
@@ -1364,6 +1415,13 @@ class CrDeckInspectorApp:
 
     def _lookup_deck_worker(self, name: str, clan: str) -> None:
         try:
+            # Show the recognised name right away; the deck area shows the
+            # streamed lookup stages until the lookup succeeds or fails.
+            if self.quick_view is not None:
+                self.quick_view.update(
+                    {"matched": {"name": name, "clan": {}}, "deck": {"cards": []},
+                     "status": "正在查询…"}
+                )
             port = self.port_var.get().strip() or "8765"
             self._ensure_browser_service(port)
             direct = bool(
@@ -1391,9 +1449,34 @@ class CrDeckInspectorApp:
                 if not direct
                 else ("[deck] %s direct lookup: %s" % (mode, label), "info")
             )
+
+            def _show_status(text):
+                # 流式进度：速览页名字下面跟着换阶段文字。
+                if self.quick_view is not None and text:
+                    self.quick_view.update(
+                        {"matched": {"name": name, "clan": {}},
+                         "deck": {"cards": []}, "status": text}
+                    )
+
             try:
+                # The API streams NDJSON: one {"status": ...} line per stage,
+                # the full result as the last line.
+                payload = None
                 with urllib.request.urlopen(url, timeout=180) as response:
-                    body = response.read().decode("utf-8", "replace")
+                    for raw in response:
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        if "status" in obj and "ok" not in obj:
+                            _show_status(str(obj.get("status") or ""))
+                            continue
+                        payload = obj
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", "replace")
                 try:
@@ -1401,7 +1484,8 @@ class CrDeckInspectorApp:
                 except ValueError:
                     detail = body
                 raise RuntimeError("API %s: %s" % (exc.code, detail)) from None
-            payload = json.loads(body)
+            if payload is None:
+                raise RuntimeError("查询流没有返回结果")
             if not payload.get("ok", True):
                 raise RuntimeError(payload.get("error") or "deck lookup failed")
             if self.quick_view is not None:
@@ -1415,6 +1499,12 @@ class CrDeckInspectorApp:
             self._ocr_events.put(("[deck] %s" % (cards or "no deck"), "resp"))
         except Exception as exc:
             self._ocr_events.put(("[deck] %s" % (exc,), "err"))
+            # 查询失败也让速览页说出来，而不是整场挂着“查询中”。
+            if self.quick_view is not None:
+                self.quick_view.update(
+                    {"matched": {"name": name, "clan": {}},
+                     "deck": {"cards": []}, "status": "查询失败"}
+                )
         finally:
             self._lookup_busy = False
 

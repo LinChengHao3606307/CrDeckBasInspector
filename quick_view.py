@@ -42,7 +42,7 @@ class QuickViewServer:
         self._httpd = None
         self._thread = None
         self._lock = threading.Lock()
-        self._data = {"name": "", "clan": "", "cards": []}
+        self._data = {"name": "", "clan": "", "status": "", "cards": []}
 
     @property
     def running(self):
@@ -100,14 +100,21 @@ class QuickViewServer:
             "name": str(matched.get("name") or payload.get("query") or ""),
             "clan": str(clan.get("name") or "") if isinstance(clan, dict) else str(clan),
             "cards": cards,
+            "status": str(payload.get("status") or ""),
         }
         with self._lock:
+            old = self._data
+            # 已显示完整卡组时，任何无卡组的更新（查询中占位、失败、误识别
+            # 名字触发的新查询）都不冲掉它；带卡组的新结果才整体替换。
+            if old["cards"] and not data["cards"]:
+                return
             self._data = data
 
     def snapshot(self):
         with self._lock:
             data = self._data
             return {"name": data["name"], "clan": data["clan"],
+                    "status": data["status"],
                     "cards": [dict(card) for card in data["cards"]]}
 
     def state_json(self) -> str:
@@ -116,6 +123,10 @@ class QuickViewServer:
     def render(self):
         data = self.snapshot()
         cards = []
+        if not data["cards"] and data["name"]:
+            # Named but no deck yet: show the streamed lookup stage.
+            cards.append('<div class="pending">%s</div>' % html.escape(
+                data["status"] or "查询中…"))
         for card in data["cards"][:8]:
             name = html.escape(card["name"])
             image = ""
@@ -192,6 +203,7 @@ h1{margin:0;text-align:center;font-size:40px;line-height:1.2}
 .cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
 .card{min-width:0;margin:0}.card img{display:block;width:100%%;aspect-ratio:5/6;object-fit:contain}
 figcaption{overflow:hidden;text-align:center;color:#e6edf3;font-size:14px;line-height:1.25}
+.cards .pending{grid-column:1/-1;text-align:center;color:#aebdce;font-size:18px;padding:40px 0}
 /* Wider than tall: name+clan stay in plain flow as an inline-block on the
    left (clan hugs the name), only the cards are a grid (inline-grid) beside
    them on the right. */
@@ -252,8 +264,16 @@ h1{font-size:34px;overflow-wrap:anywhere;text-align:left}
     document.getElementById('pname').textContent=d.name||'';
     document.getElementById('pclan').textContent=d.clan||'';
     var box=document.getElementById('pcards');
+    var cards=(d.cards||[]).slice(0,8);
     var fresh=document.createDocumentFragment();
-    (d.cards||[]).slice(0,8).forEach(function(c){fresh.appendChild(card(c));});
+    if(!cards.length&&d.name){
+      // Named but no deck yet: show the streamed lookup stage.
+      var p=document.createElement('div');
+      p.className='pending';
+      p.textContent=d.status||'查询中…';
+      fresh.appendChild(p);
+    }
+    cards.forEach(function(c){fresh.appendChild(card(c));});
     box.innerHTML='';
     box.appendChild(fresh);
     fit();

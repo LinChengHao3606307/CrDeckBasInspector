@@ -174,7 +174,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "GET /cloudflare/": "检测并尝试通过 Cloudflare 人机校验（Turnstile）",
                     "GET /current/": "返回当前页面 URL / 标题 / 完整 HTML",
                         "GET /element/?selector=<css>": "返回该 CSS 选择器命中的所有元素坐标（视口 CSS 像素）",
-                        "GET /royaleapi/deck/?name=<player>": "RoyaleAPI 按玩家名查最近卡组（human 拟人点击、无 clan 只取 index 那一条、clan 可选筛部落并最多核对 max 人、wait 秒、solve 是否自动过 CF）",
+                        "GET /royaleapi/deck/?name=<player>": "RoyaleAPI 按玩家名查最近卡组；流式响应：先回 200，然后逐行推送 {\"status\": \"...\"} 进度，最后一行是完整结果（human 拟人点击、无 clan 只取 index 那一条、clan 可选筛部落并最多核对 max 人、wait 秒、solve 是否自动过 CF）",
                         "POST /mouse/": "发送鼠标事件，移动轨迹为贝塞尔曲线手滑",
                         "POST /recording/": "开始/结束记录浏览器区域的输入事件（action: start / end）",
                         "POST /cookies/": "清除 cookie 重新触发校验页（action: clear，domain/name 可选；clear_all 清全部）",
@@ -294,17 +294,40 @@ class ApiHandler(BaseHTTPRequestHandler):
                     not in ("0", "false", "no", "off")
                 direct = (query.get("direct") or ["0"])[0].strip().lower() \
                     not in ("0", "false", "no", "off")
+                # 流式响应，像 LLM 回答那样：参数没问题先回 200，然后查询
+                # 每进行一步就写一行 JSON 状态（{"status": "..."}\n），最后
+                # 写一行完整结果。响应不带 Content-Length，用 Connection:
+                # close 让客户端读到 EOF 为止。
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self._cors()
+                self.end_headers()
+
+                def emit(obj):
+                    self.wfile.write(
+                        json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n")
+                    self.wfile.flush()
+
                 try:
+                    emit({"status": "正在准备查询…"})
                     result = royaleapi.deck_by_name(
                         self.server_api.backend,
                         name or "#" + tag.lstrip("#"),
                         clan=clan, index=index, max_candidates=max_candidates,
                         wait=wait, solve=solve, attempts=attempts, human=human,
-                        direct=direct)
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "error": str(exc)})
-                    return
-                self._send_json(200, result)
+                        direct=direct,
+                        progress=lambda text: emit({"status": text}))
+                    emit(result)
+                except Exception as exc:
+                    try:
+                        emit({"ok": False, "error": str(exc)})
+                    except Exception:
+                        pass
+                finally:
+                    royaleapi._progress = None
+                self.close_connection = True
                 return
             if path == "/element":
                 selector = (query.get("selector") or [""])[0]
