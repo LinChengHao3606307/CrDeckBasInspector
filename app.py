@@ -184,6 +184,9 @@ class CrDeckInspectorApp:
         self._ocr_events: queue.Queue[tuple[str, str]] = queue.Queue()
         self._last_ocr_at = 0.0
         self._lookup_busy = False
+        # Most recent name/clan boxes, drawn on the live preview as bboxes.
+        self._live_pair: dict | None = None
+        self._live_pair_at = 0.0
         # Frame recording for offline debugging (frames saved without bbox).
         self._recording = False
         self._rec_dir = None
@@ -915,7 +918,28 @@ class CrDeckInspectorApp:
         self._status_text = text
         self.status_label.configure(text=f"\u25cf {text}", fg=STATUS_COLORS.get(kind, MUTED))
 
+    def _draw_live_boxes(self, frame: np.ndarray) -> None:
+        """Overlay the most recent name/clan boxes on the live preview."""
+        pair = self._live_pair
+        if not pair or time.time() - self._live_pair_at > 3.0:
+            return
+        height, width = frame.shape[:2]
+        thickness = max(2, round(width / 400))
+        pad = max(3, round(width / 320))
+        for key, color in (("name", (80, 220, 80)), ("clan", (70, 70, 235))):
+            box = (pair.get(key) or {}).get("box") or []
+            if len(box) != 4:
+                continue
+            x1, y1, x2, y2 = (int(v) for v in box)
+            cv2.rectangle(
+                frame,
+                (max(0, x1 - pad), max(0, y1 - pad)),
+                (min(width - 1, x2 + pad), min(height - 1, y2 + pad)),
+                color, thickness, cv2.LINE_AA,
+            )
+
     def _show_frame(self, frame: np.ndarray) -> None:
+        self._draw_live_boxes(frame)
         width = self.video_label.winfo_width()
         height = self.video_label.winfo_height()
         if width < 20 or height < 20:
@@ -1156,6 +1180,9 @@ class CrDeckInspectorApp:
         if result.get("battle"):
             self._battle_hits += 1
             self._idle_hits = 0
+            if (result.get("name") or {}).get("box") and (result.get("clan") or {}).get("box"):
+                self._live_pair = {"name": result["name"], "clan": result["clan"]}
+                self._live_pair_at = time.time()
         else:
             self._idle_hits += 1
             self._battle_hits = 0
@@ -1164,8 +1191,9 @@ class CrDeckInspectorApp:
             self._battle_active = True
             name = ((result.get("name") or {}).get("text") or "").strip()
             clan = ((result.get("clan") or {}).get("text") or "").strip()
+            split = " [split-screen]" if result.get("split_offset") else ""
             self._ocr_events.put(
-                ("[battle] opponent: %s / %s" % (name or "?", clan or "-"), "resp")
+                ("[battle] opponent: %s / %s%s" % (name or "?", clan or "-", split), "resp")
             )
             if name:
                 self._start_deck_lookup(name, clan)
@@ -1175,6 +1203,7 @@ class CrDeckInspectorApp:
                 )
         elif self._battle_active and self._idle_hits >= 2:
             self._battle_active = False
+            self._live_pair = None
             self._ocr_events.put(("[battle] finished", "info"))
 
     @staticmethod
