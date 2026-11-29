@@ -915,6 +915,7 @@ def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
     data = None
     chosen = None
     cand_tag = ""
+    exact_fallback = None  # (cand, data, mode) 名字精确匹配但被部落筛掉的候选
     search_url = url if searched else ""
     for pos, cand in enumerate(scan):
         cand_tag = cand.get("tag", "").lstrip("#") or \
@@ -969,11 +970,25 @@ def deck_by_name(backend, name, clan="", index=0, max_candidates=10,
             continue
         if not _clan_match(clan, (data.get("clan") or {}).get("name", ""),
                            (data.get("clan") or {}).get("tag", "")):
+            # OCR 部落偶尔读错（最近一把把 Moonlight- 读成了别的）：名字
+            # 已精确匹配且有卡组的候选留作兜底，全部候选被部落筛掉时采用。
+            if (exact_fallback is None and data.get("decks")
+                    and _norm(cand.get("name")) == _norm(query)):
+                exact_fallback = (cand, data, mode)
             if effective_human and searched and more:
                 _back_to_search(backend, search_url, wait)
             continue
         chosen = cand
         break
+
+    if chosen is None and exact_fallback is not None:
+        # 全部候选都被部落筛掉，但有名字精确匹配的：部落名大概率是 OCR
+        # 读错的，直接采用精确匹配的卡组；matched.clan 用卡组页的真实
+        # 部落（比 OCR 读出的更可信）。
+        chosen, data, mode = exact_fallback
+        cand_tag = (chosen.get("tag") or "").lstrip("#") or \
+            chosen.get("href", "").split("/player/")[-1]
+        _emit("部落对不上，但名字精确匹配，直接采用 %s" % (chosen.get("name") or query))
 
     if chosen is None:
         if clan:
