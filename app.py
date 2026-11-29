@@ -1255,14 +1255,24 @@ class CrDeckInspectorApp:
 
     def _ocr_loop(self) -> None:
         recognizer = None
+        # detect() 是全核 CPU OCR（RapidOCR det+rec），逐帧全速跑会把整台
+        # 机器吃满，Tk 预览和浏览器 CF 求解器都会被饿死。战斗检测只需要
+        # 秒级节奏，限制两次检测的最小间隔。
+        min_interval = 0.7
+        last = 0.0
         while not self.stop_event.is_set():
-            self._ocr_wake.wait(timeout=0.5)
+            remaining = min_interval - (time.time() - last)
+            if remaining > 0:
+                self._ocr_wake.wait(timeout=remaining)
             self._ocr_wake.clear()
             with self._ocr_frame_lock:
                 frame = self._ocr_frame
                 self._ocr_frame = None
             if frame is None:
+                self._ocr_wake.wait(timeout=0.5)
+                self._ocr_wake.clear()
                 continue
+            last = time.time()
             try:
                 if recognizer is None:
                     from battle_annotator import BattleRecognizer

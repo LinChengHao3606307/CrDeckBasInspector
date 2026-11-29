@@ -13,6 +13,7 @@ an explicit ``--out-dir``.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import math
 import os
@@ -51,14 +52,14 @@ def _register_cuda_dlls() -> None:
     except Exception:
         package_dirs = []
     for base in package_dirs:
-        for sub in ("nvidia/cublas/bin", "nvidia/cudnn/bin", "nvidia/cuda_nvrtc/bin"):
-            folder = os.path.join(base, sub)
-            if not os.path.isdir(folder):
-                continue
+        for folder in glob.glob(os.path.join(base, "nvidia", "*", "bin")):
             try:
                 os.add_dll_directory(folder)
             except (AttributeError, OSError):
                 pass
+            # cuDNN/cuFFT 等库内部按传统搜索路径加载依赖（cudnn_engines_*、
+            # cufft64_11 等），add_dll_directory 对这条路无效；进 PATH 才能被找到。
+            os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
     try:
         import onnxruntime
 
