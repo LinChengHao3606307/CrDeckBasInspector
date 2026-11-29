@@ -963,6 +963,24 @@ class CrDeckInspectorApp:
         if self._resolution != f"{frame_w}x{frame_h}":
             self._resolution = f"{frame_w}x{frame_h}"
         self.stats_label.configure(text=f"{self._resolution}  |  {self._fps:.1f} fps")
+        self._fit_live_width(frame_w, frame_h, height)
+
+    def _fit_live_width(self, frame_w: int, frame_h: int, pane_h: int) -> None:
+        """Pin the live pane width to what the video needs when it fills the
+        pane height, so leftover black bars go to the browser pane instead."""
+        if not self._sash_placed:
+            return
+        desired = int(round(frame_w * pane_h / max(1, frame_h)))
+        total = self.panes.winfo_width()
+        if total > 640:
+            desired = min(desired, total - 640)
+        desired = max(160, desired)
+        try:
+            if abs(self.panes.sashpos(0) - desired) <= 2:
+                return
+            self.panes.sashpos(0, desired)
+        except tk.TclError:
+            pass
 
     def _render_hint(self) -> None:
         ip = self._ips[0] if self._ips else "PC_IP"
