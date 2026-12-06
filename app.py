@@ -33,6 +33,17 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from quick_view import QuickViewServer
+import dns_forwarder
+import exit_node
+import tailscale_dns
+import vpn_tun
+from browser_auto_api.config import load_config, save_config
+
+# Surface 端常驻验证器（deploy_surface_verifier.ps1 一次性部署到
+# 100.86.130.121）：ON 闸门要求它代表另一台真机高频访问常见外网、
+# 全部打通，pill 才允许变绿。
+SURFACE_VERIFIER_URL = "http://100.86.130.121:8442"
+
 from rtmp_server import (
     DEFAULT_STREAM_KEY,
     RTMP_PORT,
@@ -71,6 +82,106 @@ STATUS_COLORS = {"wait": YELLOW, "live": GREEN, "error": RED}
 
 ROOT = Path(__file__).resolve().parent
 BROWSER_READY = "@@READY@@"
+
+
+class PillToggle(tk.Canvas):
+    """Square toggle button in the app palette (matches the other flat
+    buttons): green body reading 网络代理：已开启 with the knob on the
+    right when on; gray body reading 网络代理：已关闭 with the knob on
+    the left when off. While a toggle is in flight the body dims to gray,
+    the knob disappears, the label reads 开启中 / 关闭中 and clicks are
+    ignored (cursor turns to the busy watch).
+
+    Third look, waiting: ON is promised but no chain exists yet because
+    the proxy backend is not answering. The body reads 网络代理：等待代理 in
+    yellow with the knob off, and it stays clickable - the click cancels
+    the promise. An inert pill stuck on 开启中 for minutes (proxy not
+    started yet) looked exactly like a broken switch.
+    """
+
+    ON_FILL = GREEN
+    ON_TEXT = "#0d1117"
+    OFF_FILL = PANEL_2
+    OFF_TEXT = MUTED
+    KNOB_FILL = FG
+    BUSY_FILL = "#2d333b"
+    BUSY_TEXT = MUTED
+    WAIT_FILL = "#2d333b"
+    WAIT_TEXT = YELLOW
+
+    def __init__(self, master, command, width=200, height=36):
+        super().__init__(
+            master, width=width, height=height, bg=PANEL,
+            highlightthickness=0, bd=0, cursor="hand2",
+        )
+        self._command = command
+        self._on = False
+        self._busy = False
+        self._busy_on = False
+        self._waiting = False
+        # NOTE: do not use self._w/_h — tkinter reserves them for the widget path.
+        self._pw = width
+        self._ph = height
+        self.bind("<Button-1>", self._click)
+        self.set_state(False)
+
+    def state(self) -> bool:
+        return self._on
+
+    def set_state(self, on: bool) -> None:
+        """Final state; also clears any in-flight or waiting look."""
+        self._on = bool(on)
+        self._busy = False
+        self._waiting = False
+        self._draw()
+
+    def set_busy(self, busy: bool, turning_on: bool) -> None:
+        """In-flight look while the worker runs: no knob, 开启中/关闭中."""
+        self._busy = bool(busy)
+        self._busy_on = bool(turning_on)
+        self._waiting = False
+        self._draw()
+
+    def set_waiting(self, waiting: bool) -> None:
+        """Promised ON with no chain yet: no knob, 等待代理, still clickable."""
+        self._busy = False
+        self._waiting = bool(waiting)
+        self._draw()
+
+    def _draw(self) -> None:
+        self.configure(cursor="watch" if self._busy else "hand2")
+        self.delete("all")
+        if self._busy:
+            fill, tfg = self.BUSY_FILL, self.BUSY_TEXT
+            label = "网络代理：开启中" if self._busy_on else "网络代理：关闭中"
+        elif self._waiting:
+            fill, tfg = self.WAIT_FILL, self.WAIT_TEXT
+            label = "网络代理：等待代理"
+        else:
+            fill = self.ON_FILL if self._on else self.OFF_FILL
+            tfg = self.ON_TEXT if self._on else self.OFF_TEXT
+            label = "网络代理：已开启" if self._on else "网络代理：已关闭"
+        # Square body and square knob: everything stays rectangular to
+        # match the rest of the toolbar.
+        self.create_rectangle(2, 2, self._pw - 2, self._ph - 2,
+                              fill=fill, outline="")
+        if not self._busy and not self._waiting:
+            kw = 13
+            kh = self._ph - 8
+            kx = self._pw - 6 - kw if self._on else 6
+            self.create_rectangle(kx, 4, kx + kw, 4 + kh,
+                                  fill=self.KNOB_FILL, outline="")
+        self.create_text(
+            self._pw / 2, self._ph / 2,
+            text=label,
+            fill=tfg, font=(FONT, 10, "bold"),
+        )
+
+    def _click(self, _event=None) -> None:
+        if self._busy:
+            return  # a toggle is in flight; the pill is inert until it settles
+        if self._command:
+            self._command()
 EVENT_PREFIX = "@@EV@@"
 STATE_PREFIX = "@@STATE@@"
 LOG_TAGS = {
@@ -181,6 +292,36 @@ class CrDeckInspectorApp:
         self._url_dirty = False
         self._annotating = False
         self._annotate_events: queue.Queue[tuple[str, str, str]] = queue.Queue()
+
+        # 网络代理总开关（pill 开关）：出口节点通告 + 虚拟网卡一起切。
+        # The pill may never lie, so the flags below are the whole truth:
+        #  _net_on       what is settled and proven; the pill is green only here.
+        #  _net_intent   ON is promised (the user clicked ON). Never persisted.
+        #  _net_waiting  promised, but no chain exists: no proxy backend answers.
+        #  _net_busy     a worker is running (direction: _net_busy_on). Exactly
+        #                one at a time - every worker is started through
+        #                _net_launch_worker, guard included.
+        self._net_on = False
+        self._net_sync_pending = True
+        self._net_busy = False
+        self._net_busy_on = True
+        self._net_waiting = False
+        # Pacing: after a failed attempt the guard waits before trying again;
+        # a green pill is re-proven periodically so it can never silently
+        # lie about a dead transit path.
+        self._net_retry_after = 0.0
+        self._net_next_proof = 0.0
+        # OFF residue sweep: off once Tailscale has answered "nothing left".
+        self._net_sweep_done = False
+        self._net_sweep_after = 0.0
+        # Consecutive failed ON attempts (grows the retry wait).
+        self._net_fail_streak = 0
+        # ON is a promise, not a one-shot: while True, the guard loop keeps
+        # rebuilding the chain (proxy backend missing at click time, killed
+        # later) until reality matches it. Per spec the app NEVER enables
+        # itself at launch: after a reboot the pill starts OFF and the user
+        # clicks ON — no auto-restore, no persisted intent.
+        self._net_intent = False
 
         # Live battle OCR: sample the live frames and look up the opponent deck
         # in the embedded browser once per battle.
@@ -322,6 +463,24 @@ class CrDeckInspectorApp:
         self.annotate_button.pack(side=tk.LEFT, padx=(8, 0))
         self.record_button = self._make_button(actions, "录制", self._toggle_recording)
         self.record_button.pack(side=tk.LEFT, padx=(8, 0))
+        self.net_toggle = PillToggle(actions, self._toggle_network_proxy)
+        self.net_toggle.pack(side=tk.LEFT, padx=(8, 0))
+        threading.Thread(target=self._chain_guard_loop, daemon=True).start()
+        threading.Thread(target=self._net_startup_truth, daemon=True).start()
+        tk.Label(actions, text="VPN端口", bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(
+            side=tk.LEFT, padx=(10, 2)
+        )
+        self.vpn_port_var = tk.StringVar(
+            value=str(
+                (load_config() or {}).get("vpn_proxy_port")
+                or vpn_tun.DEFAULT_PROXY_PORT
+            )
+        )
+        tk.Entry(
+            actions, textvariable=self.vpn_port_var, width=6, bg=PANEL_2, fg=FG,
+            insertbackground=FG, relief=tk.FLAT, highlightthickness=0,
+            font=("Consolas", 10),
+        ).pack(side=tk.LEFT, ipady=3)
 
         self.firewall_label = tk.Label(actions, text="", bg=PANEL, fg=YELLOW, font=(FONT, 9))
         self.firewall_label.pack(side=tk.RIGHT)
@@ -991,10 +1150,23 @@ class CrDeckInspectorApp:
         if self._booted and not self.server.alive:
             self._apply_status('Receiver stopped, click "Restart Receiver"', "error")
 
+        if self._net_sync_pending:
+            self._net_sync_pending = False
+            self._sync_net_pill()
+
         self._drain_browser_events()
         self._drain_annotation_events()
         self._drain_ocr_events()
         self.root.after(15, self._pump)
+
+    def _sync_net_pill(self) -> None:
+        """Tk thread only: draw the pill from the flags, never from a guess."""
+        if self._net_busy:
+            self.net_toggle.set_busy(True, bool(self._net_busy_on))
+        elif self._net_waiting:
+            self.net_toggle.set_waiting(True)
+        else:
+            self.net_toggle.set_state(self._net_on)
 
     def _apply_status(self, text: str, kind: str) -> None:
         self._status_text = text
@@ -1253,6 +1425,770 @@ class CrDeckInspectorApp:
             activebackground="#c0392b", activeforeground="#ffffff",
         )
         self._append_log("[record] saving frames (no bbox, 1 fps) -> %s" % out, "resp")
+
+    # ---------------- 网络代理总开关（出口节点 + 虚拟网卡） ----------------
+
+    def _chain_guard_loop(self) -> None:
+        """Keep the promised chain state true without touching the proxy.
+
+        The elevated watcher tears the whole chain down the moment the
+        SOCKS backend disappears (loop protection — required). When the
+        backend port answers again, this loop rebuilds the chain on its
+        own, so restarting the proxy never strands the phone behind a
+        stale green pill. Port-level checks only: no controller API, no
+        binding, no proxy-specific calls anywhere.
+        """
+        while not self.stop_event.is_set():
+            self.stop_event.wait(timeout=5.0)
+            try:
+                if self._net_busy:
+                    continue
+                if not self._net_intent:
+                    self._off_residue_sweep()
+                    continue
+                port = self._find_proxy_port()
+                now = time.time()
+                if vpn_tun.conductor_running():
+                    # Chain alive. Two honest re-checks; neither needs a UAC
+                    # while the chain stays up (setup answers "already up"):
+                    #  - pill gray but the promise is ON (a gate failed;
+                    #    maybe the watcher just repaired transit) -> prove
+                    #    again after a short cooldown;
+                    #  - pill green -> re-prove it periodically so it can
+                    #    never silently lie about a dead transit path.
+                    # Without a backend port there is nothing to prove
+                    # against (the watcher tears the chain down moments
+                    # after the backend dies) — wait this tick out.
+                    if port is None:
+                        continue
+                    now = time.time()
+                    if self._net_on:
+                        if now < self._net_next_proof:
+                            continue
+                        self._net_next_proof = now + 600.0
+                    else:
+                        if now < self._net_retry_after:
+                            continue
+                        self._net_retry_after = now + 180.0
+                    self._net_launch_worker(True, port)
+                    continue
+                # Promised ON, chain down (the backend quit and the watcher
+                # cleaned up). Show that truth while waiting, and rebuild as
+                # soon as a backend answers - unless an attempt just failed,
+                # in which case its back-off applies.
+                if not self._net_waiting:
+                    self._net_waiting = True
+                    self._net_on = False
+                    self._net_sync_pending = True
+                    self._set_pending_status(
+                        "Network proxy: waiting for the proxy backend "
+                        "(click the switch to cancel)", "wait")
+                    self._ocr_events.put((
+                        "[net-proxy] the chain is down while the switch is on "
+                        "- waiting for the proxy backend (click the switch to "
+                        "cancel)", "wait"))
+                if port is None or now < self._net_retry_after:
+                    continue
+                self._net_retry_after = now + 180.0
+                self._ocr_events.put((
+                    "[net-proxy] proxy backend is back - rebuilding the "
+                    "chain automatically (approve the UAC prompt)", "info"))
+                self._net_launch_worker(True, port)
+            except Exception:  # noqa: BLE001 - the guard must never die
+                continue
+
+    def _net_startup_truth(self) -> None:
+        """Set the switch from what is actually running, never from an intent.
+
+        The app never turns the switch on by itself: after a reboot nothing
+        of the chain survives, so the pill starts OFF. Two other launch
+        states exist and are both told as they are:
+          - the chain is still running (an earlier app window was closed
+            without OFF; closing the app never tears the chain down): shown
+            busy and re-proven right away, then guarded like any ON;
+          - nothing runs, but a shutdown while ON left the Tailscale side
+            behind (exit-node advertisement, split-DNS entries pointing at
+            a resolver that no longer exists): shown OFF, and the guard's
+            residue sweep removes what is left.
+        The advertisement alone used to turn the pill green at launch - a
+        shutdown while ON keeps it in the saved prefs across the reboot.
+        """
+        if exit_node.cli_path() is None:
+            self._ocr_events.put(("[exit-node] tailscale CLI not found", "err"))
+        chain_up = vpn_tun.tools_present() and vpn_tun.is_up()
+        if not chain_up:
+            return  # the default: OFF, residue (if any) is the sweep's job
+        self._ocr_events.put((
+            "[net-proxy] the chain is already running (left by an earlier "
+            "app session) - proving it now", "info"))
+        self._net_intent = True
+        self._net_launch_worker(True, self._find_proxy_port())
+
+    def _find_proxy_port(self) -> int | None:
+        """SOCKS port of a live proxy backend: the saved port first, then
+        the common ones. None when nothing answers."""
+        saved = 0
+        try:
+            saved = int((load_config() or {}).get("vpn_proxy_port") or 0)
+        except (TypeError, ValueError):
+            saved = 0
+        for candidate in ([saved] if saved else []) + list(
+                vpn_tun.COMMON_PROXY_PORTS):
+            if vpn_tun.proxy_alive(candidate) and vpn_tun.proxy_pid(candidate):
+                return candidate
+        return None
+
+    def _net_launch_worker(self, on: bool, port: int | None) -> None:
+        """Start the toggle worker; the pill is busy until it settles.
+
+        The one and only way a worker starts. The guard used to start one
+        without marking the pill busy, so its next pass five seconds later
+        started another on top - a pile of workers, each asking for UAC.
+        """
+        self._net_busy = True
+        self._net_busy_on = bool(on)
+        self._net_waiting = False
+        self._net_sync_pending = True
+        threading.Thread(
+            target=self._network_proxy_worker, args=(on, port), daemon=True
+        ).start()
+
+    def _off_residue_sweep(self) -> None:
+        """While the switch is OFF, nothing of the chain may stay advertised.
+
+        A shutdown while ON leaves no process, route or firewall rule
+        behind (all session-scoped), but the Tailscale side survives the
+        reboot: the exit-node advertisement sits in the client's saved
+        prefs and the split-DNS entries in the tailnet keep pointing the
+        phone at a PC that neither forwards nor resolves. Unelevated, and
+        it stops once Tailscale has answered with everything clean.
+        """
+        if self._net_sweep_done or time.time() < self._net_sweep_after:
+            return
+        self._net_sweep_after = time.time() + 15.0
+        if exit_node.cli_path() is None:
+            self._net_sweep_done = True
+            return
+        if exit_node.device_id() is None:
+            return  # Tailscale not answering yet (still starting): later
+        if vpn_tun.conductor_running() or vpn_tun.legacy_tun2socks_running():
+            return  # a chain is alive: not this sweep's business
+        advertised = exit_node.advertising()
+        ours, _msg = self._split_dns_ours()
+        if ours is None:
+            return  # tailnet DNS config unreadable right now: later
+        if not advertised and not ours:
+            self._net_sweep_done = True
+            if not dns_forwarder.process_running():
+                vpn_tun.clear_stale_session_files()  # bookkeeping only
+            return
+        if self._net_intent or self._net_busy:
+            return  # the user clicked meanwhile
+        # Residue found: clear it, with the pill saying so.
+        self._net_busy = True
+        self._net_busy_on = False
+        self._net_sync_pending = True
+        try:
+            if advertised:
+                self._ocr_events.put((
+                    "[net-proxy] removing the exit-node advertisement left "
+                    "over from before the last shutdown", "info"))
+                ok, msg = exit_node.disable()
+                self._ocr_events.put(("[exit-node] %s" % msg,
+                                      "resp" if ok else "err"))
+            if ours:
+                self._ocr_events.put((
+                    "[dns-split] removing the restricted resolvers left "
+                    "over from before the last shutdown", "info"))
+                self._split_dns_remove(None)
+            if (not vpn_tun.conductor_running()
+                    and not vpn_tun.legacy_tun2socks_running()
+                    and not dns_forwarder.process_running()):
+                vpn_tun.clear_stale_session_files()
+        finally:
+            self._net_on = False
+            self._net_waiting = False
+            self._net_sync_pending = True
+            self._net_busy = False
+
+    def _toggle_network_proxy(self) -> None:
+        if self._net_busy:
+            self._set_pending_status("Network proxy switch busy...", "wait")
+            return
+        if self._net_waiting:
+            target = False  # promised ON with nothing to run on: this click cancels
+        else:
+            target = not self._net_on
+        port = None
+        if target:
+            self._net_intent = True
+            port = self._vpn_port()
+            if port is None or not vpn_tun.proxy_alive(port):
+                # The entry's port is dead (or empty): probe the usual
+                # suspects before declaring "waiting" - the backend may
+                # just have moved (clash Verge mixes in 7897).
+                moved = self._find_proxy_port()
+                if moved is not None:
+                    self.vpn_port_var.set(str(moved))
+                    save_config({"vpn_proxy_port": moved})
+                    port = moved
+            listening = bool(
+                port is not None and vpn_tun.proxy_alive(port))
+            if not listening:
+                # The proxy backend is not up yet — that is fine. The
+                # switch is a promise: park the pill in the waiting look and
+                # let the guard loop wire the whole chain up the moment a
+                # SOCKS port answers. A click meanwhile cancels it.
+                self._net_waiting = True
+                self._net_on = False
+                self._net_sync_pending = True
+                self._ocr_events.put((
+                    "[net-proxy] no proxy backend listening yet - waiting; "
+                    "the chain will connect automatically once it appears "
+                    "(click the switch to cancel)", "info"))
+                self._set_pending_status(
+                    "Network proxy: waiting for the proxy backend "
+                    "(click the switch to cancel)", "wait")
+                return
+        else:
+            self._net_intent = False
+        self._set_pending_status(
+            "Network proxy: enabling..." if target else "Network proxy: disabling...",
+            "wait")
+        self._net_launch_worker(target, port)
+
+    def _vpn_port(self) -> int | None:
+        """读取输入框端口；无效时按常见端口探测本地代理并回填保存。"""
+        raw = self.vpn_port_var.get().strip()
+        try:
+            port = int(raw)
+            if 1 <= port <= 65535:
+                save_config({"vpn_proxy_port": port})
+                return port
+        except ValueError:
+            pass
+        for candidate in vpn_tun.COMMON_PROXY_PORTS:
+            if vpn_tun.proxy_alive(candidate) and vpn_tun.proxy_pid(candidate):
+                self.vpn_port_var.set(str(candidate))
+                save_config({"vpn_proxy_port": candidate})
+                return candidate
+        return None
+
+    def _tunnel_direct_domains(self) -> list[str]:
+        """直连排除清单（config.json 的 tunnel_direct_domains）。
+
+        ON 期间清单域名的解析 IP 保持物理网卡直连：进隧道的流量会丢掉
+        域名，代理只能按 IP 匹配规则，把国内目标送进它的 DIRECT 规则，
+        而 DIRECT 拨号按被劫持的默认路由走进虚拟网卡、被防环规则拦死
+        （2026-12-06 实测：本地推理网关的国内上游全灭，会话断连）。
+        """
+        try:
+            raw = (load_config() or {}).get("tunnel_direct_domains") or []
+        except Exception:
+            raw = []
+        if isinstance(raw, str):
+            raw = [raw]
+        return [str(x).strip() for x in raw if str(x).strip()]
+
+    def _network_proxy_worker(self, on: bool, port: int | None) -> None:
+        """总开关后台线程：出口节点通告 + 虚拟网卡一起切；结果交回 _pump 主线程。"""
+        errors = []
+        adapter_msg = ""   # the adapter step's own verdict, for the back-off
+        declined = False   # the user answered No to a UAC prompt
+        direct_domains = self._tunnel_direct_domains()
+        direct_pins: list[str] = []
+        t0 = time.perf_counter()
+        steps: list[str] = []
+
+        def _mark(name: str, since: float) -> None:
+            steps.append("%s %.1fs" % (name, time.perf_counter() - since))
+
+        try:
+            # ---- 虚拟网卡：把路由流量经分类 conductor 灌进本地 VPN 端口 ----
+            if on:
+                ta = time.perf_counter()
+                # 直连排除清单：点击时刻新鲜解析写入 pin 文件（guard 的周期
+                # re-prove 会再走一遍这里，CDN 轮换由此自然刷新；watcher
+                # ~70 s 内把新 pin 补上路由）。
+                direct_pins, pin_fails = vpn_tun.resolve_direct_pins(
+                    direct_domains)
+                if not vpn_tun.write_direct_pins_file(direct_pins):
+                    self._ocr_events.put((
+                        "[direct-pins] cannot write the pin file - the "
+                        "watcher refresh is disabled for this session",
+                        "wait"))
+                if pin_fails:
+                    self._ocr_events.put((
+                        "[direct-pins] unresolved: %s"
+                        % "; ".join(pin_fails[:4]), "wait"))
+                self._ocr_events.put((
+                    "[vpn-tun] requesting elevation — click Yes on the UAC "
+                    "prompt (the pill stays busy until the adapter is up)",
+                    "wait"))
+                ok, msg = vpn_tun.setup(port or vpn_tun.DEFAULT_PROXY_PORT)
+                _mark("adapter", ta)
+                adapter_msg = str(msg)
+                if ok:
+                    self._ocr_events.put(("[vpn-tun] %s" % msg, "resp"))
+                    # 手机侧 DNS：tailnet 加受限解析器（split DNS）指向本
+                    # 机 Tailscale IP；无 token 则提示一次性手动步骤。
+                    # split DNS 与出口节点批准互不依赖：并行跑，省掉串行
+                    # 的几秒 API/CLI 往返。
+                    td = time.perf_counter()
+
+                    def _dns_side() -> None:
+                        self._split_dns_apply(port or vpn_tun.DEFAULT_PROXY_PORT)
+
+                    def _exit_side() -> None:
+                        if exit_node.cli_path() is None:
+                            self._ocr_events.put(
+                                ("[exit-node] refused: tailscale CLI not found in PATH",
+                                 "err"))
+                            errors.append("exit-node: tailscale not installed")
+                            return
+                        ok3, msg3 = self._exit_node_enable_full()
+                        if not ok3:
+                            errors.append("exit-node: %s" % str(msg3)[:120])
+
+                    workers = [
+                        threading.Thread(target=_dns_side, daemon=True),
+                        threading.Thread(target=_exit_side, daemon=True),
+                    ]
+                    for th in workers:
+                        th.start()
+                    # Either side may wait on a UAC prompt of its own (the
+                    # IP-forwarding fallback elevates hidden, up to 90 s
+                    # launcher budget) plus its own polling; join with a
+                    # budget that covers a prompt the user thinks about.
+                    deadline = time.time() + 150.0
+                    for th in workers:
+                        th.join(timeout=max(0.0, deadline - time.time()))
+                    _mark("dns+exit", td)
+                else:
+                    # No adapter, no exit node. Advertising it anyway (the
+                    # old fallback) black-holed the phone: its traffic
+                    # arrived here with nothing to carry it, and the
+                    # split-DNS names had no resolver. The pill stays off
+                    # and says why.
+                    errors.append("adapter: %s" % adapter_msg[:120])
+                    declined = "UAC prompt declined" in adapter_msg
+            else:
+                td = time.perf_counter()
+                self._split_dns_remove(port)
+                ok, msg = vpn_tun.teardown()
+                adapter_msg = str(msg)
+                self._ocr_events.put(("[vpn-tun] %s" % msg, "resp" if ok else "err"))
+                if not ok:
+                    errors.append("adapter: %s" % str(msg)[:120])
+                _mark("adapter", td)
+                if exit_node.cli_path() is not None:
+                    te = time.perf_counter()
+                    ok, msg = exit_node.disable()
+                    self._ocr_events.put(
+                        ("[exit-node] %s" % msg, "resp" if ok else "err"))
+                    if not ok:
+                        errors.append("exit-node: %s" % str(msg)[:120])
+                    _mark("exit-node", te)
+            # ---- 验证闸门：逐项证实才算数，pill 才归位 ----
+            tv = time.perf_counter()
+            gate_bad: list[str] = []
+            if on:
+                # 本机组件逐项验活（conductor/网卡/路由/53 真应答）
+                for name, ok2, detail in vpn_tun.verify_up():
+                    if not ok2:
+                        gate_bad.append("local:%s %s" % (name, detail))
+                # 一层没过就不再往下测：后面的结果注定失败，只会把真正的
+                # 原因（最靠前的那一项）淹在一串衍生噪音里。
+                if not gate_bad:
+                    # 出口通告 + tailnet 批准 + 本机转发
+                    if exit_node.cli_path() is None:
+                        gate_bad.append("exit-node: tailscale CLI not found")
+                    else:
+                        token = str((load_config() or {}).get(
+                            "tailscale_api_token") or "").strip()
+                        if not exit_node.advertising():
+                            gate_bad.append("exit-node: not advertised")
+                        elif not (exit_node.approved()
+                                  or exit_node.enabled_via_api(token)):
+                            gate_bad.append(
+                                "exit-node: advertised but tailnet approval "
+                                "missing")
+                        if not exit_node.forwarding_enabled():
+                            # An advertised exit node that carries nothing
+                            # is worse than none: the phone's packets arrive
+                            # here and die.
+                            gate_bad.append(
+                                "exit-node: IP forwarding off on the "
+                                "Tailscale adapter")
+                if not gate_bad:
+                    # split DNS 确实在 tailnet 里
+                    sd_ok, sd_msg = self._split_dns_present_check()
+                    if not sd_ok:
+                        gate_bad.append("split-dns: %s" % sd_msg)
+                if not gate_bad:
+                    # 直连排除清单：配置了域名却一条 IP 都没解析出来，或
+                    # 路由表里一条 pin 都不在位 → 清单内目标在 ON 下必死，
+                    # pill 不得变绿。部分在位是 CDN 轮换后的正常中间态
+                    # （watcher ~70 s 补齐），如实记录、不打断。
+                    if direct_domains:
+                        if not direct_pins:
+                            gate_bad.append(
+                                "direct-pins: none resolved from %d "
+                                "configured domains" % len(direct_domains))
+                        else:
+                            present, total, pin_note = (
+                                vpn_tun.direct_pin_status(direct_pins))
+                            if present == 0:
+                                gate_bad.append("direct-pins: %s" % pin_note)
+                            elif present < total:
+                                self._ocr_events.put((
+                                    "[direct-pins] partial: %s" % pin_note,
+                                    "wait"))
+                # Surface 真机高频访问常见外网，全 OK 才算通过；本机
+                # 没起齐时跳过远测（结果注定失败，白等几分钟）。
+                if gate_bad:
+                    self._ocr_events.put((
+                        "[net-proxy] skipping the Surface test - the local "
+                        "chain is not fully up yet", "info"))
+                else:
+                    surf_ok, surf_msg = self._surface_verify()
+                    if not surf_ok:
+                        gate_bad.append("surface: %s" % surf_msg)
+            else:
+                # 本机残留逐项验尸；有残留 → 提权强杀一轮 → 复验
+                time.sleep(2.0)  # let the killed processes actually die
+                local_bad = [name for name, ok2, _ in vpn_tun.verify_down()
+                             if not ok2]
+                forwarding_on = (exit_node.cli_path() is not None
+                                 and exit_node.forwarding_enabled())
+                if local_bad or forwarding_on:
+                    # Including "everything is gone except IP forwarding":
+                    # the force-clean script resets it, so OFF ends exactly
+                    # like a reboot (where the adapter comes up Disabled).
+                    okf, msgf = vpn_tun.force_clean()
+                    self._ocr_events.put((
+                        "[net-proxy] force-clean: %s" % msgf,
+                        "resp" if okf else "err"))
+                    local_bad = [name for name, ok2, _ in
+                                 vpn_tun.verify_down() if not ok2]
+                gate_bad.extend("left:%s" % name for name in local_bad)
+                if forwarding_on and exit_node.forwarding_enabled():
+                    gate_bad.append("left:forwarding still enabled on the "
+                                    "Tailscale adapter")
+                # 出口通告确认摘净（最多再试两次）
+                if exit_node.cli_path() is not None:
+                    for _ in range(2):
+                        if not exit_node.advertising():
+                            break
+                        ok2, msg2 = exit_node.disable()
+                        self._ocr_events.put(
+                            ("[exit-node] %s" % msg2,
+                             "resp" if ok2 else "err"))
+                    if exit_node.advertising():
+                        gate_bad.append("left:exit-node still advertised")
+                # split DNS 确认摘净
+                dc_ok, dc_msg = self._split_dns_clean_check()
+                if not dc_ok:
+                    gate_bad.append("left:split-dns %s" % dc_msg)
+            # ON: 每项都绿才算开。OFF: 有任何残留 pill 保持「已开启」
+            # （确实还有东西活着）；全净才是真·关。
+            self._net_on = (not gate_bad) if on else bool(gate_bad)
+            for line in gate_bad[:4]:
+                self._ocr_events.put(("[net-proxy] gate: %s" % line, "err"))
+            if gate_bad:
+                errors.append("gate: %s" % "; ".join(gate_bad)[:110])
+            _mark("verify", tv)
+            summary = "[net-proxy] %s in %.1fs (%s)" % (
+                "ON" if on else "OFF", time.perf_counter() - t0,
+                ", ".join(steps) or "no steps")
+            self._ocr_events.put((summary, "resp"))
+            # Also land the timing breakdown on disk for later analysis.
+            try:
+                log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        "net_proxy_timing.log")
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write("%s %s | %s\n" % (
+                        time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "ON" if on else "OFF", summary))
+            except OSError:
+                pass
+        except Exception as exc:  # noqa: BLE001 - worker must never wedge the toggle
+            self._ocr_events.put(("[net-proxy] worker crash: %r" % (exc,), "err"))
+            errors.append("worker crash: %r" % (exc,))
+            # Unproven either way. An ON that crashed is not on; an OFF that
+            # crashed is off only if nothing of the chain is left running.
+            self._net_on = (not on) and bool(
+                vpn_tun.tools_present() and vpn_tun.is_up())
+        finally:
+            self._net_settle(on, errors, adapter_msg, declined)
+
+    def _net_settle(self, on: bool, errors: list[str], adapter_msg: str,
+                    declined: bool) -> None:
+        """Worker end state: status line, guard pacing, then release the pill.
+
+        Order matters. Every flag is written BEFORE _net_busy drops and
+        _net_sync_pending rises last: the Tk thread redraws from the flags
+        once it sees the pending mark, so a flag written after it would be
+        a redraw nobody triggers.
+        """
+        now = time.time()
+        declined = declined or any(
+            "UAC prompt declined" in str(e) for e in errors)
+        if declined:
+            # An explicit No ends the promise. It used to live on and the
+            # guard re-asked every three minutes until the user clicked OFF.
+            self._net_intent = False
+            self._ocr_events.put((
+                "[net-proxy] the UAC prompt was declined - the switch "
+                "returns to OFF (click the switch again to retry)", "wait"))
+        if on and self._net_intent and not vpn_tun.conductor_running():
+            # Promised ON, but no chain exists: wait for the proxy backend,
+            # visibly, instead of showing a switch that claims nothing.
+            self._net_waiting = True
+            self._net_on = False
+        else:
+            self._net_waiting = False
+        if errors:
+            self._set_pending_status(
+                "Network proxy: %s" % "; ".join(errors)[:140], "error")
+        elif self._net_on:
+            self._set_pending_status("Network proxy on", "live")
+        elif self._net_waiting:
+            self._set_pending_status(
+                "Network proxy: waiting for the proxy backend "
+                "(click the switch to cancel)", "wait")
+        else:
+            self._set_pending_status("Network proxy off", "info")
+        if not self._net_on:
+            # Off (or only waiting): whatever is still advertised is residue
+            # once the intent is gone - let the guard look again.
+            self._net_sweep_done = False
+            self._net_sweep_after = now + 20.0
+        # Pace the guard: after a failed attempt wait before the next one,
+        # and re-prove a green pill periodically so it can never silently
+        # lie about a dead transit path.
+        self._net_retry_after = now + self._next_retry_delay(
+            on, bool(errors), adapter_msg)
+        self._net_next_proof = now + 600.0
+        self._net_busy = False
+        self._net_sync_pending = True
+
+    def _next_retry_delay(self, on: bool, failed: bool,
+                          adapter_msg: str) -> float:
+        """Seconds the guard must wait before it may act after a worker.
+
+        Zero whenever there is nothing to back off from (OFF, success, a
+        declined prompt). Otherwise by cause: a proxy that answers the port
+        check but cannot carry a request gets short, growing waits (it may
+        just be starting up); anything else gets three minutes, so a
+        persistent failure costs one UAC prompt per three minutes at most.
+        """
+        if not on or not failed or "UAC prompt declined" in adapter_msg:
+            self._net_fail_streak = 0
+            return 0.0
+        self._net_fail_streak += 1
+        if adapter_msg.startswith("refused:"):
+            return min(30.0 * self._net_fail_streak, 180.0)
+        return 180.0
+
+    def _split_dns_apply(self, port: int | None) -> None:
+        """开启侧：把受限解析器写进 tailnet（有 token 走 API）。"""
+        token = str((load_config() or {}).get("tailscale_api_token") or "").strip()
+        resolver_ip = dns_forwarder.tailscale_ipv4()
+        if not token:
+            self._ocr_events.put((
+                "[dns-split] no API token — phone YouTube needs the one-time "
+                "admin-console step (DNS_SETUP.md): restricted nameserver "
+                f"{resolver_ip or '100.x.y.z (tailscale ip -4)'} for the "
+                "Google/YouTube domains, Use with exit node ON", "err"))
+            return
+        ok, msg = tailscale_dns.apply_split_dns(
+            token, dns_forwarder.proxy_dns_domains(), resolver_ip or "", port)
+        self._ocr_events.put(("[dns-split] %s" % msg, "resp" if ok else "err"))
+
+    def _split_dns_remove(self, port: int | None) -> None:
+        """关闭侧：摘掉本机添加的受限解析器，手机回落自身 DNS。"""
+        token = str((load_config() or {}).get("tailscale_api_token") or "").strip()
+        if not token:
+            self._ocr_events.put((
+                "[dns-split] note: if you added the restricted nameserver "
+                "manually, remove it in the admin console (see DNS_SETUP.md)",
+                "info"))
+            return
+        ok, msg = tailscale_dns.remove_split_dns(
+            token, dns_forwarder.proxy_dns_domains(),
+            dns_forwarder.tailscale_ipv4() or "", port)
+        self._ocr_events.put(("[dns-split] %s" % msg, "resp" if ok else "err"))
+
+    def _surface_verify(self) -> tuple[bool, str]:
+        """让 Surface 真机高频访问常见外网；全打通才返回 True。
+
+        验证器是部署在 Surface 上的常驻小服务（开机自启），它先把
+        exit node 指到本机再真实发起 HTTP 请求——所以这个闸门测的就
+        是手机/平板实际走的那条链路，不是本机自测。
+        """
+        base = str((load_config() or {}).get("surface_verifier_url")
+                   or SURFACE_VERIFIER_URL).rstrip("/")
+        # 直连验证器：显式清空代理（系统代理是 CFW 时，100.x 目标走
+        # 7890 会死——CFW 转不进 Tailscale 网段）。
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        # 等验证器活着（Surface 可能刚开机，计划任务启动要几秒）
+        ping_ok = False
+        deadline = time.time() + 30.0
+        while time.time() < deadline:
+            try:
+                with opener.open(base + "/ping", timeout=4) as resp:
+                    if resp.status == 200:
+                        ping_ok = True
+                        break
+            except Exception:  # noqa: BLE001 - unreachable until it is not
+                time.sleep(2.0)
+        if not ping_ok:
+            return False, ("verifier unreachable (is the Surface on? did "
+                           "the ChainVerifier task deploy?)")
+        # /check 立即返回，浏览在验证器后台跑，结果从 /result 轮询拉。
+        kick_epoch = int(time.time())
+        try:
+            with opener.open(base + "/check?rounds=2", timeout=10) as resp:
+                json.loads(resp.read(4096).decode("utf-8", "replace"))
+        except Exception as exc:  # noqa: BLE001
+            return False, "check kick failed: %r" % (str(exc)[:80],)
+        data = None
+        deadline = time.time() + 300.0
+        while time.time() < deadline:
+            time.sleep(3.0)
+            try:
+                with opener.open(base + "/result", timeout=6) as resp:
+                    data = json.loads(
+                        resp.read(262144).decode("utf-8", "replace"))
+            except Exception:  # noqa: BLE001 - transient, keep polling
+                continue
+            if (isinstance(data, dict) and data.get("ok") is not None
+                    and int(data.get("epoch") or 0) >= kick_epoch - 2):
+                break
+            data = None
+        if not isinstance(data, dict):
+            return False, "no verifier result within 300s"
+        results = data.get("results") or []
+        bad = [r for r in results if not r.get("ok")]
+        # 打通=每个请求都拿到了 HTTP 状态（链路全通）；4xx/5xx 是站点
+        # 拒绝节点共享 IP（机器人盾），单独标注不算链路失败。
+        blocked = sorted({str(r.get("site")) for r in results
+                          if r.get("ok") and int(r.get("status") or 0) >= 400})
+        if data.get("ok") and not bad:
+            if blocked:
+                return True, ("%d requests all answered; content-blocked "
+                              "by site: %s" % (len(results),
+                                               ", ".join(blocked)[:70]))
+            return True, "%d requests all ok" % len(results)
+        names = sorted({str(r.get("site")) for r in bad})
+        return False, "%d/%d unreachable: %s" % (
+            len(bad), len(results), ", ".join(names)[:110])
+
+    def _split_dns_ours(self) -> tuple[list[str] | None, str]:
+        """Split-DNS entries that point at this PC's Tailscale IP.
+
+        Returns (list of domain keys, message); the list is None when the
+        tailnet config could not be read at all (API down, token bad) — the
+        caller must treat that as "unknown", never as "clean".
+        """
+        token = str((load_config() or {}).get(
+            "tailscale_api_token") or "").strip()
+        if not token:
+            return [], "no token — entries unmanaged"
+        resolver_ip = (dns_forwarder.tailscale_ipv4() or "").lower()
+        cfg, msg = tailscale_dns.get_dns_configuration(token)
+        if cfg is None:
+            return None, "config unreadable (%s)" % msg[:60]
+        split = cfg.get("splitDNS") or {}
+        ours = [
+            str(key) for key, value in split.items()
+            if isinstance(value, list) and value and resolver_ip and all(
+                isinstance(r, dict)
+                and str(r.get("address", "")).lower() == resolver_ip
+                for r in value)
+        ]
+        return ours, ("%d entries" % len(ours)) if ours else "clean"
+
+    def _split_dns_present_check(self) -> tuple[bool, str]:
+        """开启侧：确认 tailnet 里有指向本机的受限解析器条目。"""
+        ours, msg = self._split_dns_ours()
+        if ours is None:
+            return False, msg
+        if not ours:
+            return False, "no restricted entries point at this PC"
+        return True, msg
+
+    def _split_dns_clean_check(self) -> tuple[bool, str]:
+        """关闭侧：确认 tailnet 里已经没有指向本机的受限解析器条目。"""
+        ours, msg = self._split_dns_ours()
+        if ours is None:
+            return False, msg
+        if ours:
+            return False, "%d entries remain" % len(ours)
+        return True, msg
+
+    def _exit_node_enable_full(self) -> tuple[bool, str]:
+        """开启出口通告并补齐转发/批准（原出口节点按钮的完整流程）。"""
+        ok, msg = exit_node.enable()
+        if not ok:
+            self._ocr_events.put(("[exit-node] %s" % msg, "err"))
+            return False, msg
+        self._ocr_events.put(("[exit-node] %s" % msg, "resp"))
+
+        # Fallback only: the pill's elevated setup script already turns
+        # forwarding on (one UAC covers both). This covers the chain being
+        # up while the Tailscale adapter was re-created with forwarding off
+        # (Tailscale restarted mid-session). Same structured elevation
+        # markers as every other UAC: a declined prompt is known at once,
+        # whatever language Windows speaks.
+        forwarding_note = ""
+        if not exit_node.forwarding_enabled():
+            script = exit_node.write_forwarding_script()
+            if script:
+                okf, outf = vpn_tun._elevate_nowait(script, [])
+                if vpn_tun._elevation_refused(outf):
+                    forwarding_note = "UAC prompt declined"
+                else:
+                    deadline = time.time() + 30
+                    while time.time() < deadline:
+                        if exit_node.forwarding_enabled():
+                            break
+                        time.sleep(1.0)
+                    if not exit_node.forwarding_enabled():
+                        forwarding_note = (
+                            "elevated helper ran but Forwarding still reads "
+                            "Disabled")
+            else:
+                forwarding_note = "cannot write elevation script"
+        if forwarding_note:
+            self._ocr_events.put(
+                ("[exit-node] IP forwarding not confirmed: %s" % forwarding_note, "err"))
+            return False, "forwarding: %s" % forwarding_note
+
+        token = str((load_config() or {}).get("tailscale_api_token") or "").strip()
+        if token:
+            # PrimaryRoutes is always empty for exit-node devices (Tailscale
+            # quirk), so the old CLI-only check returned False forever and
+            # burned an approve POST plus an 8x1s poll on every ON. Ask the
+            # API's enabled-routes instead; both helpers cache on success.
+            already = exit_node.approved() or exit_node.enabled_via_api(token)
+            if not already:
+                ok2, msg2 = exit_node.approve_via_api(token)
+                self._ocr_events.put(("[exit-node] %s" % msg2, "resp" if ok2 else "err"))
+                if not exit_node.approved():
+                    exit_node.enabled_via_api(token)
+                    if not exit_node.approved():
+                        time.sleep(2.0)
+                        exit_node.enabled_via_api(token)
+
+        if exit_node.approved():
+            self._ocr_events.put(
+                ("[exit-node] approved — R machines can select this PC", "resp"))
+        else:
+            self._ocr_events.put(
+                ("[exit-node] advertised — awaiting admin-console approval", "wait"))
+        return True, "exit node advertised"
 
     def _ocr_loop(self) -> None:
         recognizer = None
@@ -1557,6 +2493,20 @@ class CrDeckInspectorApp:
 
 
 def main() -> None:
+    # Single instance, enforced by a named Windows mutex: two app processes
+    # each ran their own guard loop and worker, raced teardown/setup against
+    # each other and (with duplicated watchers) helped black-hole the
+    # machine's networking until reboot. The lock lives for the process
+    # lifetime; the OS releases it on exit or crash.
+    import ctypes
+    ctypes.windll.kernel32.CreateMutexW(None, False,
+                                        "CrDeckBasInspector_SingleInstance")
+    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        ctypes.windll.user32.MessageBoxW(
+            None, "CrDeckBasInspector 已在运行（请使用已打开的窗口）。\n"
+                  "为避免两个实例互相打架导致断网，本次启动直接退出。",
+            "已在运行", 0x40)
+        return
     root = tk.Tk()
     CrDeckInspectorApp(root)
     root.mainloop()

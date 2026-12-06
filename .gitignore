@@ -17,3 +17,25 @@ recordings/
 annotated/
 results/
 source_videos/
+
+# DNS forwarder runtime files
+dns_forwarder.log
+dns_forwarder_status.json
+
+# Pill (vpn_tun) runtime artifacts and per-ON rendered scripts
+conductor.log
+conductor_stderr.log
+net_proxy_timing.log
+setup_vpn_tun_result.txt
+force_clean_result.txt
+vpn_tun_state.json
+vpn_tun_escape_ips.txt
+vpn_tun_escape_history.txt
+vpn_tun_direct_pins.txt
+setup_vpn_tun.ps1
+teardown_vpn_tun.ps1
+vpn_tun_watcher.ps1
+force_clean_vpn_tun.ps1
+enable_ts_forwarding.ps1
+remove_dns_firewall.ps1
+agent_render_check/

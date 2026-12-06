@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import socket
 import subprocess
 import sys
@@ -34,7 +35,6 @@ HLS_PORT = 8888
 WEBRTC_PORT = 8889
 API_PORT = 9997
 DEFAULT_STREAM_KEY = "crdeck"
-PREFERRED_STREAM_IP = "100.107.25.42"
 FIREWALL_RULE = "CrDeckInspector RTMP 1935"
 
 CONFIG_TEXT = f"""# Generated automatically by CrDeckInspector
@@ -76,9 +76,35 @@ def default_route_ip() -> str | None:
         return None
 
 
+def tailscale_ip(timeout: float = 5.0) -> str | None:
+    """This machine's Tailscale IPv4 via the CLI; None when unavailable.
+
+    The phone is a tailnet device, so this is the address it reaches the PC
+    on when it is away from the same LAN. Detected at runtime, never
+    hardcoded, so the project works on any machine out of the box.
+    """
+    exe = shutil.which("tailscale")
+    if exe is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [exe, "ip", "-4"],
+            capture_output=True, text=True, errors="ignore", timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if line.count(".") == 3 and line.startswith("100."):
+            return line
+    return None
+
+
 def lan_ips() -> list[str]:
     """List usable LAN IPv4 addresses, with the default route address first."""
-    skip = ("vmware", "virtualbox", "vethernet", "loopback", "tailscale", "bluetooth")
+    skip = ("vmware", "virtualbox", "vethernet", "loopback", "tailscale",
+            "bluetooth", "proxytun")
     result: list[str] = []
     for name, addrs in psutil.net_if_addrs().items():
         if any(word in name.lower() for word in skip):
@@ -87,12 +113,17 @@ def lan_ips() -> list[str]:
             if addr.family != socket.AF_INET:
                 continue
             ip = addr.address
-            if ip.startswith(("127.", "169.254.")):
+            # 198.18.* is the ProxyTun virtual adapter range: when the
+            # network-proxy pill is ON it is never a valid stream address.
+            if ip.startswith(("127.", "169.254.", "198.18.")):
                 continue
             if ip not in result:
                 result.append(ip)
-    for preferred in (default_route_ip(), PREFERRED_STREAM_IP):
-        if preferred and not preferred.startswith(("127.", "169.254.")):
+    # Iterated in this order because each insert(0, ...) lands on top:
+    # the Tailscale IP is the address the phone reaches over the tailnet,
+    # the default-route LAN address is the same-LAN fallback.
+    for preferred in (default_route_ip(), tailscale_ip()):
+        if preferred and not preferred.startswith(("127.", "169.254.", "198.18.")):
             if preferred in result:
                 result.remove(preferred)
             result.insert(0, preferred)
@@ -231,9 +262,46 @@ class MediaMtxServer:
                 zip_path.unlink(missing_ok=True)
         raise RuntimeError(f"Failed to download MediaMTX: {last_error}")
 
+    def _reclaim_ports(self) -> None:
+        """Kill a leftover mediamtx.exe from a previous run.
+
+        stop.bat now kills mediamtx.exe too, but the app can also crash or
+        be killed outright, leaving an orphan that still holds RTMP/API
+        ports. self.alive only tracks the child we spawned ourselves, so
+        without this a fresh start would launch a second instance that
+        cannot bind its ports.
+        """
+        for _ in range(3):
+            pid = self._rtmp_listener_pid()
+            if pid is None:
+                return
+            try:
+                proc = psutil.Process(pid)
+                if proc.name().lower() == "mediamtx.exe":
+                    proc.kill()
+            except psutil.Error:
+                pass
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                if self._rtmp_listener_pid() is None:
+                    break
+                time.sleep(0.25)
+
+    @staticmethod
+    def _rtmp_listener_pid() -> int | None:
+        try:
+            for conn in psutil.net_connections(kind="inet"):
+                if (conn.laddr and conn.laddr.port == RTMP_PORT
+                        and conn.status == psutil.CONN_LISTEN):
+                    return conn.pid
+        except Exception:  # noqa: BLE001 - psutil access can be restricted
+            return None
+        return None
+
     def start(self) -> None:
         if self.alive:
             return
+        self._reclaim_ports()
         self.ensure_ready()
         self._stop.clear()
         self.last_error = ""
